@@ -11,50 +11,17 @@ dns_set() {
     if [[ $(echo -e "1.11.99\n$is_core_ver" | sort -V | head -n1) == '1.11.99' ]]; then
         is_dns_new=1
     fi
-    if [[ $1 ]]; then
-        case ${1,,} in
-        11 | 1111)
-            is_dns_use=${is_dns_list[0]}
-            ;;
-        88 | 8888)
-            is_dns_use=${is_dns_list[1]}
-            ;;
-        gg | google)
-            is_dns_use=${is_dns_list[2]}
-            ;;
-        cf | cloudflare)
-            is_dns_use=${is_dns_list[3]}
-            ;;
-        nosex | family)
-            is_dns_use=${is_dns_list[4]}
-            ;;
-        set)
-            if [[ $2 ]]; then
-                is_dns_use=${2,,}
-            else
-                ask string is_dns_use "请输入 DNS: "
-            fi
-            ;;
-        none)
-            is_dns_use=none
-            ;;
-        *)
-            err "无法识别 DNS 参数: $@"
-            ;;
-        esac
-    else
-        is_tmp_list=(${is_dns_list[@]})
-        ask list is_dns_use null "\n请选择 DNS:\n"
-        if [[ $is_dns_use == "set" ]]; then
-            ask string is_dns_use "请输入 DNS: "
-        fi
+    is_tmp_list=("${is_dns_list[@]}")
+    ask list is_dns_use null "\n请选择 DNS:\n" || return 0
+    if [[ $is_dns_use == set ]]; then
+        ask string is_dns_use "请输入 DNS: " || return 0
     fi
     is_dns_use_bak=$is_dns_use
     if [[ $is_dns_use == "none" ]]; then
         update_config_json '.dns={}' || return 1
     else
         if [[ $is_dns_new ]]; then
-            dns_set_server $is_dns_use
+            dns_set_server "$is_dns_use" || return 1
             update_config_json --arg type "$is_dns_type" --arg server "$is_dns_use" \
                 '.dns.servers=[{type:$type,server:$server,domain_resolver:"local"},{tag:"local",type:"local"}]' || return 1
         else
@@ -75,6 +42,7 @@ dns_set_server() {
             ;;
         *)
             err "无法识别 DNS 类型!"
+            return 1
             ;;
         esac
     else

@@ -1,105 +1,48 @@
-# 介绍
+# Debian 12 sing-box 安装与管理
 
-最好用的 sing-box 一键安装脚本 & 管理脚本
+本脚本专用于 Debian 12（Bookworm）的 64 位 `amd64` 和 `arm64` 系统。安装需要 root 权限和 systemd。
 
-# 特点
+## 安装
 
-- 快速安装
-- 无敌好用
-- 零学习成本
-- 自动化 TLS
-- 简化所有流程
-- 兼容 sing-box 命令
-- 强大的快捷参数
-- 支持所有常用协议
-- 一键添加 VLESS-REALITY (默认)
-- 一键添加 TUIC
-- 一键添加 Trojan
-- 一键添加 Hysteria2
-- 一键添加 Shadowsocks 2022
-- 一键添加 VMess-(TCP/HTTP/QUIC)
-- 一键添加 VMess-(WS/H2/HTTPUpgrade)-TLS
-- 一键添加 VLESS-(WS/H2/HTTPUpgrade)-TLS
-- 一键添加 Trojan-(WS/H2/HTTPUpgrade)-TLS
-- 一键启用 BBR
-- 一键更改伪装网站
-- 一键更改 (端口/UUID/密码/域名/路径/加密方式/SNI/等...)
-- 还有更多...
+以 root 身份运行：
 
-# 执行
-```
-curl -L https://github.com/CarterLeeAlt/sing-box/raw/main/install.sh | bash
+```sh
+curl -fL https://github.com/CarterLeeAlt/sing-box/raw/main/install.sh | bash
 ```
 
-# 文档
+首次安装会检查 BBR 与 `fq` 队列，尝试清理冲突和重复设置并启用 BBR，然后创建一个 VLESS-REALITY 节点。环境不支持 BBR 或应用失败时，安装器会给出原因并继续安装。
 
-安装及使用：https://233boy.com/sing-box/sing-box-script/
+安装器还支持 `-l` 从当前目录取脚本、`-v` 指定 sing-box 版本、`-p` 指定下载代理、`-f` 指定本地核心压缩包和 `-h` 查看安装器帮助。
 
-# 帮助
+## 日常使用
 
-使用：`sing-box help`
+运行 `sb` 或 `sing-box` 进入交互菜单。入口仅接受无参启动。主菜单显示 sing-box 和已安装的 Caddy 的版本及运行状态，以及公网 IPv4、IPv6 和 BBR 状态。回车退出主菜单。
 
-```
-sing-box script v1.0 by 233boy
-Usage: sing-box [options]... [args]...
+| 主菜单 | 功能 |
+| --- | --- |
+| 添加配置 | 先检查 BBR，再从 21 种协议中选一种并生成配置。 |
+| 更改配置 | 按当前协议选择可改项目，例如协议、端口、域名、路径、密码、UUID、加密方式、SNI 和目标地址。 |
+| 查看配置 | 显示参数。支持分享链接的协议还会显示链接和二维码。 |
+| 删除配置 | 支持单选、多个编号、编号区间和 `all` 全选，执行前列出文件并要求确认。 |
+| 运行管理 | 启动、停止或重启 sing-box。 |
+| 更新 | 更新核心、脚本或已安装的 Caddy。 |
+| 卸载 | 移除 sing-box，可选同时卸载 Caddy。 |
+| 帮助 | 查看交互菜单用法。 |
+| 其他 | 启用或修复 BBR、管理日志、测试运行、重装脚本和设置 DNS。 |
+| 关于 | 查看项目和上游链接。 |
 
-基本:
-   v, version                                      显示当前版本
-   ip                                              返回当前主机的 IP
-   pbk                                             同等于 sing-box generate reality-keypair
-   get-port                                        返回一个可用的端口
-   ss2022                                          返回一个可用于 Shadowsocks 2022 的密码
+### 添加节点
 
-一般:
-   a, add [protocol] [args... | auto]              添加配置
-   c, change [name] [option] [args... | auto]      更改配置
-   d, del, rm [name...]                            删除一个或多个配置**
-   i, info [name]                                  查看配置
-   qr [name]                                       二维码信息
-   url [name]                                      URL 信息
-   log                                             查看日志
-更改:
-   full [name] [...]                               更改多个参数
-   id [name] [uuid | auto]                         更改 UUID
-   host [name] [domain]                            更改域名
-   port [name] [port | auto]                       更改端口
-   path [name] [path | auto]                       更改路径
-   passwd [name] [password | auto]                 更改密码
-   key [name] [Private key | atuo] [Public key]    更改密钥
-   method [name] [method | auto]                   更改加密方式
-   sni [name] [ ip | domain]                       更改 serverName
-   new [name] [...]                                更改协议
-   web [name] [domain]                             更改伪装网站
+- `*-TLS` 填写已解析到服务器公网地址的域名。Caddy 负责 TLS，节点后端使用回环监听。首次安装 Caddy 时，如果 80 或 443 已被占用，菜单会明示两个备用端口并要求确认。
+- `Direct` 填写目标地址和目标端口。其他协议选定后直接生成配置。
+- 随机监听端口统一从 `20000–32767` 抽取，避开正在监听和已写入配置的端口。菜单会按协议生成独立凭据和 TLS 路径。
+- 21 种协议包括 TUIC、Trojan、Hysteria2、Shadowsocks、Socks、Direct、VMess 的 WS/TCP/HTTP/QUIC、VLESS 的 REALITY/HTTP2-REALITY，以及 VMess、VLESS、Trojan 各自的 WS/H2/HTTPUpgrade TLS 变体。
 
-进阶:
-   dns [...]                                       设置 DNS
-   dd, ddel [name...]                              删除一个或多个配置** (同 del)
-   fix [name]                                      修复一个配置
-   fix-all                                         修复全部配置
-   fix-caddyfile                                   修复 Caddyfile
-   fix-config.json                                 修复 config.json
-   import                                          导入 sing-box/v2ray 脚本配置
+### BBR 与日志
 
-管理:
-   un, uninstall                                   卸载
-   u, update [core | sh | caddy] [ver]             更新
-   U, update.sh                                    更新脚本
-   s, status                                       运行状态
-   start, stop, restart [caddy]                    启动, 停止, 重启
-   t, test                                         测试运行
-   reinstall                                       重装脚本
+- BBR 检查 `/etc/sysctl.conf` 和 `/etc/sysctl.d/*.conf`，展示冲突、重复及后加载的设置。创建节点时可选择当场修复或在提示后继续。持久化设置保存在 `/etc/sysctl.d/99-bbr.conf`，卸载后仍供系统使用。
+- 在「其他 → 日志管理」可实时查看、设置日志级别、禁用日志或清空日志文件。日志菜单可用回车、`0` 或 `q` 返回。
 
-测试:
-   debug [name]                                    显示一些 debug 信息, 仅供参考
-   gen [...]                                       同等于 add, 但只显示 JSON 内容, 不创建文件, 测试使用
-   no-auto-tls [...]                               同等于 add, 但禁止自动配置 TLS, 可用于 *TLS 相关协议
-其他:
-   bbr                                             启用 BBR, 如果支持
-   bin [...]                                       运行 sing-box 命令, 例如: sing-box bin help
-   [...] [...]                                     兼容绝大多数的 sing-box 命令, 例如: sing-box generate uuid
-   h, help                                         显示此帮助界面
+## 项目链接
 
-谨慎使用 del, ddel: 带参数会直接删除匹配配置无需确认; 不带参数进入交互多选确认
-反馈问题) https://github.com/233boy/sing-box/issues
-文档(doc) https://233boy.com/sing-box/sing-box-script/
-```
+[反馈问题](https://github.com/CarterLeeAlt/sing-box/issues) · [sing-box 核心文档](https://sing-box.sagernet.org/)

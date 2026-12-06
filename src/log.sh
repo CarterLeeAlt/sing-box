@@ -1,47 +1,42 @@
-is_log_level_list=(
-    trace
-    debug
-    info
-    warn
-    error
-    fatal
-    panic
-    none
-    del
-)
-log_set() {
-    local is_log_level_use
-    if [[ $1 ]]; then
-        for v in ${is_log_level_list[@]}; do
-            [[ $(grep -E -i "^${1,,}$" <<<$v) ]] && is_log_level_use=$v && break
-        done
-        [[ ! $is_log_level_use ]] && {
-            err "无法识别 log 参数: $@ \n请使用 $is_core log [${is_log_level_list[@]}] 进行相关设定.\n备注: del 参数仅临时删除 log 文件; none 参数将不会生成 log 文件."
-        }
-        case $is_log_level_use in
-        del)
-            rm -rf $is_log_dir/*.log
-            msg "\n $(_green 已临时删除 log 文件, 如果你想要完全禁止生成 log 文件请使用: $is_core log none)\n"
-            ;;
-        none)
-            update_config_json '.log={"disabled":true}' || return 1
-            rm -rf $is_log_dir/*.log
-            ;;
-        *)
-            update_config_json --arg output "/var/log/$is_core/access.log" --arg level "$is_log_level_use" \
-                '.log={output:$output,level:$level,timestamp:true}' || return 1
-            ;;
-        esac
+#!/bin/bash
 
-        manage restart &
-        [[ $1 != 'del' ]] && msg "\n已更新 Log 设定为: $(_green $is_log_level_use)\n"
-        return 0
-    else
+log_menu() {
+    local log_level log_file
+    ask list log_action "实时查看日志 设置日志级别 禁用日志 清空日志文件" \
+        '\n请选择日志操作（回车、0 或 q 返回）：\n' || return 0
+    case $REPLY in
+    1)
         if [[ -f $is_log_dir/access.log ]]; then
-            msg "\n 提醒: 按 $(_green Ctrl + C) 退出\n"
-            tail -f $is_log_dir/access.log
+            msg '按 Ctrl+C 结束实时查看。'
+            tail -f "$is_log_dir/access.log"
         else
-            err "无法找到 log 文件."
+            warn "找不到 $is_log_dir/access.log，日志可能尚未生成或已禁用。"
         fi
-    fi
+        ;;
+    2)
+        ask list log_level 'trace debug info warn error fatal panic' '\n请选择日志级别：\n' || return 0
+        update_config_json --arg output "$is_log_dir/access.log" --arg level "$log_level" \
+            '.log={output:$output,level:$level,timestamp:true}' || return 1
+        manage restart &
+        msg "已更新日志级别为 $log_level。"
+        ;;
+    3)
+        update_config_json '.log={"disabled":true}' || return 1
+        rm -f -- "$is_log_dir"/*.log
+        local remove_status=$?
+        manage restart &
+        (( remove_status == 0 )) || { err '日志已禁用，但无法清理全部日志文件。'; return 1; }
+        msg '已禁用日志并清理日志文件。'
+        ;;
+    4)
+        for log_file in "$is_log_dir"/*.log; do
+            [[ -f $log_file && ! -L $log_file ]] || continue
+            if ! : >"$log_file"; then
+                err "无法清空 $log_file。"
+                return 1
+            fi
+        done
+        msg '已清空日志文件。'
+        ;;
+    esac
 }

@@ -1,5 +1,10 @@
 #!/bin/bash
 
+if (( ${#args[@]} > 0 )); then
+    printf '%s\n' '本脚本仅支持交互菜单，请直接运行 sb' >&2
+    exit 1
+fi
+
 author=233boy
 # github=https://github.com/233boy/sing-box
 
@@ -38,9 +43,8 @@ is_err=$(_red_bg 错误!)
 is_warn=$(_red_bg 警告!)
 
 err() {
-    echo -e "\n$is_err $@\n"
-    [[ $is_dont_auto_exit ]] && return
-    exit 1
+    echo -e "\n$is_err $@\n" >&2
+    return 1
 }
 
 warn() {
@@ -49,22 +53,22 @@ warn() {
 
 # load bash script.
 load() {
-    . $is_sh_dir/src/$1
+    . "$is_sh_dir/src/$1"
 }
 
-# yum or apt-get
-cmd=$(type -P apt-get || type -P yum)
+cmd=$(type -P apt-get)
 
 # x64
-case $(arch) in
-amd64 | x86_64)
+case $(uname -m):$(dpkg --print-architecture) in
+amd64:amd64 | x86_64:amd64)
     is_arch="amd64"
     ;;
-*aarch64* | *armv8*)
+arm64:arm64 | aarch64:arm64)
     is_arch="arm64"
     ;;
 *)
-    err "此脚本仅支持 64 位系统..."
+    err "此脚本仅支持 64 位 amd64 或 arm64 系统。"
+    exit 1
     ;;
 esac
 
@@ -78,7 +82,6 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=CarterLeeAlt/$is_core
-is_pkg="wget curl unzip tar jq qrencode"
 is_config_json=$is_core_dir/config.json
 is_caddy_bin=/usr/local/bin/caddy
 is_caddy_dir=/etc/caddy
@@ -87,9 +90,6 @@ is_caddyfile=$is_caddy_dir/Caddyfile
 is_caddy_conf=$is_caddy_dir/$author
 is_http_port=80
 is_https_port=443
-
-# core ver
-is_core_ver=$($is_core_bin version | head -n1 | cut -d " " -f3)
 
 # tmp tls key
 is_tls_cer=$is_core_dir/bin/tls.cer
@@ -102,31 +102,13 @@ is_tls_key=$is_core_dir/bin/tls.key
     rm $is_tls_tmp
 }
 
-if [[ $(pgrep -f $is_core_bin) ]]; then
-    is_core_status=$(_green running)
-else
-    is_core_status=$(_red_bg stopped)
-    is_core_stop=1
-fi
 if [[ -f $is_caddy_bin && -d $is_caddy_dir ]] && systemctl cat caddy.service &>/dev/null; then
-    is_caddy=1
     # fix caddy run; ver >= 2.8.2
     if [[ -f /lib/systemd/system/caddy.service && ! -f /etc/systemd/system/caddy.service ]] &&
         ! grep -q -- '--adapter caddyfile' /lib/systemd/system/caddy.service; then
         load systemd.sh
         install_service caddy
         systemctl restart caddy &
-    fi
-    is_caddy_ver=$($is_caddy_bin version | head -n1 | cut -d " " -f1)
-    is_tmp_http_port=$(grep -E '^ {2,}http_port|^http_port' $is_caddyfile | grep -E -o [0-9]+)
-    is_tmp_https_port=$(grep -E '^ {2,}https_port|^https_port' $is_caddyfile | grep -E -o [0-9]+)
-    [[ $is_tmp_http_port ]] && is_http_port=$is_tmp_http_port
-    [[ $is_tmp_https_port ]] && is_https_port=$is_tmp_https_port
-    if [[ $(pgrep -f $is_caddy_bin) ]]; then
-        is_caddy_status=$(_green running)
-    else
-        is_caddy_status=$(_red_bg stopped)
-        is_caddy_stop=1
     fi
 fi
 
@@ -169,9 +151,5 @@ _ensure_core_stop_timeout() {
 }
 
 _ensure_core_stop_timeout || :
-load public-ip.sh
-load core.sh
-if (( ${#args[@]} == 0 )); then
-    args=(main)
-fi
-main "${args[@]}"
+load bbr.sh && load public-ip.sh && load core.sh || exit 1
+is_main_menu

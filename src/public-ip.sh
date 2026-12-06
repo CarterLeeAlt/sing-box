@@ -15,35 +15,20 @@ _run_with_timeout() {
 _pkg_run() {
     local action=$1
     shift
-    local -a options=()
-    case ${cmd##*/} in
-    apt-get)
-        options=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1)
-        DEBIAN_FRONTEND=noninteractive _run_with_timeout 60 "$cmd" "${options[@]}" "$action" -y "$@"
-        ;;
-    yum)
-        options=(--setopt=timeout=10 --setopt=retries=2)
-        _run_with_timeout 60 "$cmd" "${options[@]}" "$action" -y "$@"
-        ;;
-    *) return 1 ;;
-    esac
+    local -a options=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1)
+    DEBIAN_FRONTEND=noninteractive _run_with_timeout 60 "$cmd" "${options[@]}" "$action" -y "$@"
 }
 
 ensure_ip_deps() {
     [[ $EUID == 0 && ${cmd-} ]] && command -v "$cmd" >/dev/null 2>&1 || return 0
-    local dns_package item pkg bin
+    local item pkg bin
     local -a requested=("$@") missing=()
-    case ${cmd##*/} in
-    apt-get) dns_package=dnsutils ;;
-    yum) dns_package=bind-utils ;;
-    *) return 0 ;;
-    esac
     (( ${#requested[@]} )) || requested=(curl)
     for item in "${requested[@]}"; do
         case $item in
-        dig | dnsutils | bind-utils)
+        dig | dnsutils)
             bin=dig
-            pkg=$dns_package
+            pkg=dnsutils
             ;;
         *)
             bin=$item
@@ -55,16 +40,12 @@ ensure_ip_deps() {
     [[ ${#missing[@]} != 0 ]] || return 0
     printf '正在安装缺失组件: %s\n' "${missing[*]}" >&2
     if ! _pkg_run install "${missing[@]}" >&2; then
-        if [[ ${cmd##*/} == apt-get ]]; then
-            _pkg_run update >&2 || :
-        else
-            _pkg_run install epel-release >&2 || :
-        fi
+        _pkg_run update >&2 || :
         if ! _pkg_run install "${missing[@]}" >&2; then
             if (( ${#missing[@]} > 1 )); then
                 for pkg in "${missing[@]}"; do
                     bin=$pkg
-                    [[ $pkg == "$dns_package" ]] && bin=dig
+                    [[ $pkg == dnsutils ]] && bin=dig
                     command -v "$bin" >/dev/null 2>&1 && continue
                     _pkg_run install "$pkg" >&2 ||
                         printf '警告: 组件 %s 安装失败，将使用现有工具继续。\n' "$pkg" >&2
@@ -548,7 +529,6 @@ get_ip_dual() {
 get_ip() {
     local force=${1-}
     if [[ $force != force ]]; then
-        [[ ${is_no_auto_tls-} || ${is_gen-} || ${is_dont_get_ip-} ]] && return 0
         if [[ ${is_ip_probed_v4-} || ${is_ip_probed_v6-} ]] &&
             ( is_valid_public_ipv4 "${ip-}" || is_valid_public_ipv6 "${ip-}" ); then
             return 0

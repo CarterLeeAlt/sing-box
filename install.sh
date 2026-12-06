@@ -30,12 +30,14 @@ warn() {
     echo -e "\n$is_warn $@\n"
 }
 
-# root
-[[ $EUID != 0 ]] && err "当前非 ${yellow}ROOT用户.${none}"
-
-# yum or apt-get, ubuntu/debian/centos
-cmd=$(type -P apt-get || type -P yum)
-[[ ! $cmd ]] && err "此脚本仅支持 ${yellow}(Ubuntu or Debian or CentOS)${none}."
+if ! (
+    unset ID VERSION_ID
+    [[ -r /etc/os-release ]] && . /etc/os-release && [[ $ID == debian && $VERSION_ID == 12 ]]
+); then
+    err "此安装器仅支持 Debian 12 (Bookworm)，请检查 /etc/os-release。"
+fi
+[[ $EUID == 0 ]] || err "请以 root 身份执行安装。"
+cmd=$(type -P apt-get) || err "此系统缺少 apt-get。"
 
 # systemd
 [[ ! $(type -P systemctl) ]] && {
@@ -43,15 +45,15 @@ cmd=$(type -P apt-get || type -P yum)
 }
 
 # x64
-case $(uname -m) in
-amd64 | x86_64)
+case $(uname -m):$(dpkg --print-architecture) in
+amd64:amd64 | x86_64:amd64)
     is_arch=amd64
     ;;
-*aarch64* | *armv8*)
+arm64:arm64 | aarch64:arm64)
     is_arch=arm64
     ;;
 *)
-    err "此脚本仅支持 64 位系统..."
+    err "此安装器仅支持 64 位 amd64 或 arm64 系统。"
     ;;
 esac
 
@@ -65,9 +67,7 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=$author/$is_core
-is_dns_pkg=dnsutils
-[[ ${cmd##*/} == yum ]] && is_dns_pkg=bind-utils
-is_pkg=(wget tar curl jq "$is_dns_pkg")
+is_pkg=(wget curl unzip tar jq qrencode iproute2 procps dnsutils kmod util-linux)
 is_config_json=$is_core_dir/config.json
 
 # load bash script.
@@ -126,44 +126,29 @@ show_help() {
 # install dependent pkg
 install_pkg() {
     local package binary
-    local -a missing=() options
-    case ${cmd##*/} in
-    apt-get) options=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1) ;;
-    yum) options=(--setopt=timeout=10 --setopt=retries=2) ;;
-    esac
+    local -a missing=() options=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1)
     for package in "$@"; do
-        binary=$package
-        [[ $package == "$is_dns_pkg" ]] && binary=dig
+        case $package in
+        dnsutils) binary=dig ;;
+        iproute2) binary=ss ;;
+        procps) binary=sysctl ;;
+        kmod) binary=modinfo ;;
+        util-linux) binary=flock ;;
+        *) binary=$package ;;
+        esac
         command -v "$binary" >/dev/null || missing+=("$package")
     done
     if (( ${#missing[@]} )); then
         msg warn "安装依赖包 > ${missing[*]}"
-        if [[ ${cmd##*/} == apt-get ]]; then
-            DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
-        else
-            _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
-        fi
+        DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
         if (( PIPESTATUS[0] != 0 )); then
-            if [[ ${cmd##*/} == apt-get ]]; then
-                msg warn "更新软件源索引后重试安装..."
-                DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" update -y 2>&1 | tee -a "$install_log" || :
-                DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
-            else
-                msg warn "尝试补充软件源后重试安装..."
-                _run_with_timeout 120 "$cmd" "${options[@]}" install -y epel-release 2>&1 | tee -a "$install_log" || :
-                _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
-            fi
+            msg warn "更新软件源索引后重试安装..."
+            DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" update -y 2>&1 | tee -a "$install_log" || :
+            DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
             if (( PIPESTATUS[0] != 0 )); then
                 msg warn "批量安装依赖失败，逐个安装缺失组件..."
                 for package in "${missing[@]}"; do
-                    binary=$package
-                    [[ $package == "$is_dns_pkg" ]] && binary=dig
-                    command -v "$binary" >/dev/null && continue
-                    if [[ ${cmd##*/} == apt-get ]]; then
-                        DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "$package" 2>&1 | tee -a "$install_log"
-                    else
-                        _run_with_timeout 120 "$cmd" "${options[@]}" install -y "$package" 2>&1 | tee -a "$install_log"
-                    fi
+                    DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "$package" 2>&1 | tee -a "$install_log"
                     if (( PIPESTATUS[0] != 0 )); then
                         msg warn "安装 $package 失败。"
                     fi
@@ -171,7 +156,7 @@ install_pkg() {
             fi
         fi
     fi
-    for binary in wget tar curl; do
+    for binary in wget tar curl ss flock; do
         if ! command -v "$binary" >/dev/null; then
             msg err "缺少必需组件 $binary，请检查 $cmd 的安装输出。"
             return 1
@@ -306,7 +291,7 @@ main() {
 
     # check old version
     [[ -f $is_sh_bin && -d $is_core_dir/bin && -d $is_sh_dir && -d $is_conf_dir ]] && {
-        err "检测到脚本已安装, 如需重装请使用${green} ${is_core} reinstall ${none}命令."
+        err "检测到脚本已安装。如需重装，请运行 sb，选择「其他 → 重装脚本」。"
     }
 
     # check parameters
@@ -370,8 +355,13 @@ main() {
         tar zxf "$script_archive" -C "$sh_src_dir" 2>&1 | tee -a "$install_log"
         (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
     fi
-    if [[ ! -f $sh_src_dir/src/public-ip.sh || ! -f $sh_src_dir/src/core.sh || ! -f $sh_src_dir/$is_core.sh ]]; then
+    if [[ ! -f $sh_src_dir/src/public-ip.sh || ! -f $sh_src_dir/src/core.sh || ! -f $sh_src_dir/src/bbr.sh || ! -f $sh_src_dir/$is_core.sh ]]; then
         msg err "脚本包不完整。"
+        exit_and_del_tmpdir
+    fi
+    if ! grep -Eq '^[[:blank:]]*with_conf_lock[[:blank:]]*\([[:blank:]]*\)' "$sh_src_dir/src/core.sh" ||
+        ! grep -Eq '^[[:blank:]]*_bbr_ensure_on_install[[:blank:]]*\([[:blank:]]*\)' "$sh_src_dir/src/bbr.sh"; then
+        msg err "脚本包版本与当前安装器不匹配（缺少 with_conf_lock 或 _bbr_ensure_on_install 入口函数）。"
         exit_and_del_tmpdir
     fi
     . "$sh_src_dir/src/public-ip.sh" || exit_and_del_tmpdir
@@ -426,8 +416,13 @@ main() {
     mkdir -p $is_conf_dir
 
     load core.sh || exit_and_del_tmpdir
+    if load bbr.sh; then
+        _bbr_ensure_on_install
+    else
+        warn "无法加载 BBR 检查脚本，将继续安装。"
+    fi
     # create a reality config
-    add reality || exit_and_del_tmpdir
+    with_conf_lock add reality || exit_and_del_tmpdir
     # remove tmp dir and exit.
     exit_and_del_tmpdir ok
 }
