@@ -17,6 +17,7 @@ in_conf() {
     path="${ws_path}${h2_path}"
     host="${ws_host}${h2_host}"
     [[ ! $uuid ]] && uuid=$trojan_password
+    is_config_saved=
     if [[ $host ]]; then
         if [[ $is_caddy && -f $is_caddy_conf/$host.conf ]]; then
             tmp_tlsport=$(grep -E -o "$host:[1-9][0-9]?+" $is_caddy_conf/$host.conf | sed s/.*://)
@@ -47,7 +48,7 @@ in_conf() {
 
         esac
     fi
-    [[ ! $is_not_in_conf ]] && msg "导入: $1 $is_tips_msg" && rm $1
+    [[ ! $is_not_in_conf && $is_config_saved ]] && msg "导入: $1 $is_tips_msg" && rm "$1"
 }
 is_change=1
 is_dont_auto_exit=1

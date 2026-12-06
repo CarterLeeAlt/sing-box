@@ -52,12 +52,6 @@ load() {
     . $is_sh_dir/src/$1
 }
 
-# wget add --no-check-certificate
-_wget() {
-    # [[ $proxy ]] && export https_proxy=$proxy
-    wget --no-check-certificate "$@"
-}
-
 # yum or apt-get
 cmd=$(type -P apt-get || type -P yum)
 
@@ -83,15 +77,14 @@ is_conf_dir=$is_core_dir/conf
 is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
-is_sh_repo=$author/$is_core
-is_pkg="wget unzip tar qrencode"
+is_sh_repo=CarterLeeAlt/$is_core
+is_pkg="wget curl unzip tar jq qrencode"
 is_config_json=$is_core_dir/config.json
 is_caddy_bin=/usr/local/bin/caddy
 is_caddy_dir=/etc/caddy
 is_caddy_repo=caddyserver/caddy
 is_caddyfile=$is_caddy_dir/Caddyfile
 is_caddy_conf=$is_caddy_dir/$author
-is_caddy_service=$(systemctl list-units --full -all | grep caddy.service)
 is_http_port=80
 is_https_port=443
 
@@ -115,14 +108,15 @@ else
     is_core_status=$(_red_bg stopped)
     is_core_stop=1
 fi
-if [[ -f $is_caddy_bin && -d $is_caddy_dir && $is_caddy_service ]]; then
+if [[ -f $is_caddy_bin && -d $is_caddy_dir ]] && systemctl cat caddy.service &>/dev/null; then
     is_caddy=1
     # fix caddy run; ver >= 2.8.2
-    [[ ! $(grep '\-\-adapter caddyfile' /lib/systemd/system/caddy.service) ]] && {
+    if [[ -f /lib/systemd/system/caddy.service && ! -f /etc/systemd/system/caddy.service ]] &&
+        ! grep -q -- '--adapter caddyfile' /lib/systemd/system/caddy.service; then
         load systemd.sh
         install_service caddy
         systemctl restart caddy &
-    }
+    fi
     is_caddy_ver=$($is_caddy_bin version | head -n1 | cut -d " " -f1)
     is_tmp_http_port=$(grep -E '^ {2,}http_port|^http_port' $is_caddyfile | grep -E -o [0-9]+)
     is_tmp_https_port=$(grep -E '^ {2,}https_port|^https_port' $is_caddyfile | grep -E -o [0-9]+)
@@ -136,6 +130,46 @@ if [[ -f $is_caddy_bin && -d $is_caddy_dir && $is_caddy_service ]]; then
     fi
 fi
 
+_ensure_core_stop_timeout() {
+    [[ $EUID == 0 ]] || return 0
+    local unit_file="/lib/systemd/system/${is_core}.service" line need_reload= current_stop= migrated=0
+    [[ -f $unit_file ]] || return 0
+    if ! grep -q '^TimeoutStopSec=' "$unit_file"; then
+        if ! sed -i '/^ExecStart=/a TimeoutStopSec=5s' "$unit_file"; then
+            warn "更新 ${unit_file} 的 TimeoutStopSec 失败。"
+            return 1
+        fi
+        migrated=1
+        if ! systemctl daemon-reload &>/dev/null; then
+            warn "已写入 TimeoutStopSec=5s 到 ${unit_file}，但 systemctl daemon-reload 失败，请手动执行。"
+            return 1
+        fi
+    fi
+    if grep -q '^TimeoutStopSec=5s$' "$unit_file"; then
+        while IFS= read -r line; do
+            case $line in
+            NeedDaemonReload=*) need_reload=${line#*=} ;;
+            TimeoutStopUSec=*) current_stop=${line#*=} ;;
+            esac
+        done < <(systemctl show -p NeedDaemonReload -p TimeoutStopUSec "$is_core" 2>/dev/null)
+        if [[ $need_reload == yes ]]; then
+            if ! systemctl daemon-reload &>/dev/null; then
+                warn "systemctl daemon-reload 失败，TimeoutStopSec=5s 尚未生效。"
+                return 1
+            fi
+            current_stop=
+            while IFS= read -r line; do
+                [[ $line == TimeoutStopUSec=* ]] && current_stop=${line#*=}
+            done < <(systemctl show -p TimeoutStopUSec "$is_core" 2>/dev/null)
+        fi
+        if (( migrated )) && [[ $current_stop && $current_stop != 5s && $current_stop != 5000000 ]]; then
+            warn "已更新 ${unit_file}，但当前生效 TimeoutStopUSec=${current_stop}（可能存在 /etc/systemd/system 本地覆写）。"
+        fi
+    fi
+}
+
+_ensure_core_stop_timeout || :
+load public-ip.sh
 load core.sh
 [[ ! $args ]] && args=main
 main $args

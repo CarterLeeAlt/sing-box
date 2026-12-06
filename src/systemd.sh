@@ -13,6 +13,7 @@ After=network.target nss-lookup.target
 User=root
 NoNewPrivileges=true
 ExecStart=$is_core_bin run -c $is_config_json -C $is_conf_dir
+TimeoutStopSec=5s
 Restart=on-failure
 RestartPreventExitStatus=23
 LimitNPROC=10000
@@ -23,7 +24,7 @@ ProtectSystem=full
 #AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 
 [Install]
-WantedBy=multi-user.target"
+WantedBy=multi-user.target" || return 1
         ;;
     caddy)
         cat >/lib/systemd/system/caddy.service <<<"
@@ -48,11 +49,10 @@ ProtectSystem=full
 #AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
-WantedBy=multi-user.target"
+WantedBy=multi-user.target" || return 1
         ;;
     esac
 
     # enable, reload
-    systemctl enable $1
-    systemctl daemon-reload
+    systemctl enable "$1" && systemctl daemon-reload
 }

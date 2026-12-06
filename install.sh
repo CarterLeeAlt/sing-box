@@ -1,6 +1,6 @@
 #!/bin/bash
 
-author=flyduckfly
+author=CarterLeeAlt
 
 # bash fonts colors
 red='\e[31m'
@@ -42,9 +42,6 @@ cmd=$(type -P apt-get || type -P yum)
     err "此系统缺少 ${yellow}(systemctl)${none}, 请尝试执行:${yellow} ${cmd} update -y;${cmd} install systemd -y ${none}来修复此错误."
 }
 
-# wget installed or none
-is_wget=$(type -P wget)
-
 # x64
 case $(uname -m) in
 amd64 | x86_64)
@@ -68,38 +65,33 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=$author/$is_core
-is_pkg="wget tar"
+is_dns_pkg=dnsutils
+[[ ${cmd##*/} == yum ]] && is_dns_pkg=bind-utils
+is_pkg=(wget tar curl jq "$is_dns_pkg")
 is_config_json=$is_core_dir/config.json
-tmp_var_lists=(
-    tmpcore
-    tmpsh
-    tmpjq
-    is_core_ok
-    is_sh_ok
-    is_jq_ok
-    is_pkg_ok
-)
-
-# tmp dir
-tmpdir=$(mktemp -u)
-[[ ! $tmpdir ]] && {
-    tmpdir=/tmp/tmp-$RANDOM
-}
-
-# set up var
-for i in ${tmp_var_lists[*]}; do
-    export $i=$tmpdir/$i
-done
 
 # load bash script.
 load() {
-    . $is_sh_dir/src/$1
+    . "$is_sh_dir/src/$1"
+}
+
+_run_with_timeout() {
+    local seconds=$1
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 1 "$seconds" "$@"
+    else
+        "$@"
+    fi
 }
 
 # wget add --no-check-certificate with progress bar
 _wget() {
-    [[ $proxy ]] && export https_proxy=$proxy
-    wget --no-check-certificate --show-progress $*
+    local -a progress=()
+    if wget --help 2>&1 | grep -- '--show-progress' >/dev/null; then
+        progress=(-q --show-progress)
+    fi
+    _run_with_timeout 180 wget --no-check-certificate "${progress[@]}" "$@"
 }
 
 # print a mesage
@@ -133,157 +125,111 @@ show_help() {
 
 # install dependent pkg
 install_pkg() {
-    cmd_not_found=
-    for i in $*; do
-        [[ ! $(type -P $i) ]] && cmd_not_found="$cmd_not_found,$i"
+    local package binary
+    local -a missing=() options
+    case ${cmd##*/} in
+    apt-get) options=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1) ;;
+    yum) options=(--setopt=timeout=10 --setopt=retries=2) ;;
+    esac
+    for package in "$@"; do
+        binary=$package
+        [[ $package == "$is_dns_pkg" ]] && binary=dig
+        command -v "$binary" >/dev/null || missing+=("$package")
     done
-    if [[ $cmd_not_found ]]; then
-        pkg=$(echo $cmd_not_found | sed 's/,/ /g')
-        msg warn "安装依赖包 >${pkg}"
-        $cmd install -y $pkg 2>&1 | tee -a /tmp/sb_install.log
-        if [[ $? != 0 ]]; then
-            [[ $cmd =~ yum ]] && yum install epel-release -y &>/dev/null
-            $cmd update -y &>/dev/null
-            $cmd install -y $pkg 2>&1 | tee -a /tmp/sb_install.log
-            [[ $? == 0 ]] && >$is_pkg_ok
+    if (( ${#missing[@]} )); then
+        msg warn "安装依赖包 > ${missing[*]}"
+        if [[ ${cmd##*/} == apt-get ]]; then
+            DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
         else
-            >$is_pkg_ok
+            _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
         fi
-    else
-        >$is_pkg_ok
+        if (( PIPESTATUS[0] != 0 )); then
+            if [[ ${cmd##*/} == apt-get ]]; then
+                msg warn "更新软件源索引后重试安装..."
+                DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" update -y 2>&1 | tee -a "$install_log" || :
+                DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
+            else
+                msg warn "尝试补充软件源后重试安装..."
+                _run_with_timeout 120 "$cmd" "${options[@]}" install -y epel-release 2>&1 | tee -a "$install_log" || :
+                _run_with_timeout 120 "$cmd" "${options[@]}" install -y "${missing[@]}" 2>&1 | tee -a "$install_log"
+            fi
+            if (( PIPESTATUS[0] != 0 )); then
+                msg warn "批量安装依赖失败，逐个安装缺失组件..."
+                for package in "${missing[@]}"; do
+                    binary=$package
+                    [[ $package == "$is_dns_pkg" ]] && binary=dig
+                    command -v "$binary" >/dev/null && continue
+                    if [[ ${cmd##*/} == apt-get ]]; then
+                        DEBIAN_FRONTEND=noninteractive _run_with_timeout 120 "$cmd" "${options[@]}" install -y "$package" 2>&1 | tee -a "$install_log"
+                    else
+                        _run_with_timeout 120 "$cmd" "${options[@]}" install -y "$package" 2>&1 | tee -a "$install_log"
+                    fi
+                    if (( PIPESTATUS[0] != 0 )); then
+                        msg warn "安装 $package 失败。"
+                    fi
+                done
+            fi
+        fi
     fi
+    for binary in wget tar curl; do
+        if ! command -v "$binary" >/dev/null; then
+            msg err "缺少必需组件 $binary，请检查 $cmd 的安装输出。"
+            return 1
+        fi
+    done
 }
 
 # download file with progress
 download() {
+    local link name output url response
     case $1 in
     core)
-        [[ ! $is_core_ver ]] && is_core_ver=$(_wget -qO- "https://api.github.com/repos/${is_core_repo}/releases/latest?v=$RANDOM" | grep tag_name | grep -E -o 'v([0-9.]+)')
-        [[ $is_core_ver ]] && link="https://github.com/${is_core_repo}/releases/download/${is_core_ver}/${is_core}-${is_core_ver:1}-linux-${is_arch}.tar.gz"
         name=$is_core_name
-        tmpfile=$tmpcore
-        is_ok=$is_core_ok
+        if [[ ! $is_core_ver ]]; then
+            printf '正在检查 %s 最新版本...\n' "$name"
+            url="https://api.github.com/repos/${is_core_repo}/releases/latest?v=$RANDOM"
+            local api_file=$tmpdir/release.json
+            if command -v curl >/dev/null; then
+                _run_with_timeout 12 curl -fsSL --connect-timeout 5 --max-time 10 --retry 1 -o "$api_file" "$url" && response=$(<"$api_file") || response=
+            else
+                _run_with_timeout 12 wget --no-check-certificate -q --dns-timeout=5 --connect-timeout=5 --read-timeout=5 --tries=2 -O "$api_file" "$url" && response=$(<"$api_file") || response=
+            fi
+            rm -f -- "$api_file"
+            is_core_ver=$(jq -er '.tag_name | select(type == "string" and test("^v[0-9]+(\\.[0-9]+)+$"))' <<<"$response" 2>/dev/null) || {
+                msg err "获取 ${name} 最新版本失败."
+                return 1
+            }
+        fi
+        link="https://github.com/${is_core_repo}/releases/download/${is_core_ver}/${is_core}-${is_core_ver:1}-linux-${is_arch}.tar.gz"
+        output=$core_archive
         ;;
     sh)
         link=https://github.com/${is_sh_repo}/releases/latest/download/code.tar.gz
         name="$is_core_name 脚本"
-        tmpfile=$tmpsh
-        is_ok=$is_sh_ok
+        output=$script_archive
         ;;
     jq)
         link=https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$is_arch
         name="jq"
-        tmpfile=$tmpjq
-        is_ok=$is_jq_ok
+        output=$jq_file
         ;;
     esac
 
-    [[ $link ]] && {
-        msg warn "下载 ${name} > ${link}"
-        echo "正在下载 ${name}..."
-        if _wget -t 3 -q -c $link -O $tmpfile; then
-            mv -f $tmpfile $is_ok
-            echo -e "${green}✓ ${name} 下载完成${none}"
-        else
-            echo -e "${red}✗ ${name} 下载失败${none}"
-            return 1
-        fi
-    }
-}
-
-# get server ip
-get_ip() {
-    # 1. 定义 API 列表，包含你要求的 Cloudflare 接口和原本的 JSON 接口
-    # 优先使用 Cloudflare 接口，因为它们的响应最快且最稳定
-    local api_endpoints=(
-        "https://one.one.one.one/cdn-cgi/trace"
-        "https://cloudflare.com/cdn-cgi/trace"
-        "https://api-ipv4.ip.sb/geoip"
-        "https://api.ipapi.is"
-        "https://myip.ipip.net/json"
-        "https://ifconfig.co/json"
-        "https://ipapi.co/json"
-    )
-
-    local response
-    local extracted_ip
-
-    for api in "${api_endpoints[@]}"; do
-        # 2. 增加 5 秒超时限制，防止在“更改配置”时无限期卡住
-        response=$(_wget -4 -qO- --timeout=5 --tries=1 "$api" 2>/dev/null)
-        
-        if [[ -n "$response" ]]; then
-            # 3. 判断响应格式：如果是 Cloudflare 的 trace 格式，提取 ip= 之后的内容
-            if echo "$response" | grep -q "ip="; then
-                extracted_ip=$(echo "$response" | grep "ip=" | cut -d= -f2)
-            # 4. 如果是普通的 JSON 格式，使用 jq 解析
-            else
-                extracted_ip=$(echo "$response" | jq -r '.ip // .query // .address // .ip_address' 2>/dev/null)
-            fi
-
-            # 5. 最终验证并导出变量
-            if [[ -n "$extracted_ip" && "$extracted_ip" != "null" ]]; then
-                # 使用 export ip=xxx 格式，确保与脚本后续逻辑兼容
-                export ip="$extracted_ip"
-                return 0
-            fi
-        fi
-        sleep 0.5
-    done
-
-    # 如果全部失败，清空变量防止残留旧数据
-    export ip=""
-    return 1
-}
-
-# check background tasks status
-check_status() {
-    # dependent pkg install fail
-    [[ ! -f $is_pkg_ok ]] && {
-        msg err "安装依赖包失败"
-        msg err "请尝试手动安装依赖包: $cmd update -y; $cmd install -y $is_pkg"
-        is_fail=1
-    }
-
-    # download file status
-    if [[ $is_wget ]]; then
-        [[ ! -f $is_core_ok ]] && {
-            msg err "下载 ${is_core_name} 失败"
-            is_fail=1
-        }
-        [[ ! -f $is_sh_ok ]] && {
-            msg err "下载 ${is_core_name} 脚本失败"
-            is_fail=1
-        }
-        [[ ! -f $is_jq_ok ]] && {
-            msg err "下载 jq 失败"
-            is_fail=1
-        }
+    msg warn "下载 ${name} > ${link}"
+    if _wget -t 3 --dns-timeout=10 --connect-timeout=10 --read-timeout=30 -c "$link" -O "$output.part" &&
+        [[ -s $output.part ]] && mv -f -- "$output.part" "$output"; then
+        msg ok "${name} 下载完成"
     else
-        [[ ! $is_fail ]] && {
-            is_wget=1
-            [[ ! $is_core_file ]] && {
-                echo -e "\n${yellow}开始下载 ${is_core_name}...${none}"
-                download core
-            }
-            [[ ! $local_install ]] && {
-                echo -e "\n${yellow}开始下载 ${is_core_name} 脚本...${none}"
-                download sh
-            }
-            [[ $jq_not_found ]] && {
-                echo -e "\n${yellow}开始下载 jq...${none}"
-                download jq
-            }
-            get_ip
-            wait
-            check_status
-        }
+        msg err "${name} 下载失败"
+        return 1
     fi
+}
 
-    # found fail status, remove tmp dir and exit.
-    [[ $is_fail ]] && {
+check_status() {
+    if ! jq --version >/dev/null || [[ ! -s $core_archive || ( ! $local_install && ! -s $script_archive ) ]]; then
+        msg err "依赖或安装文件不完整。"
         exit_and_del_tmpdir
-    }
+    fi
 }
 
 # parameters check
@@ -300,7 +246,7 @@ pass_args() {
             shift 2
             ;;
         -l | --local-install)
-            [[ ! -f ${PWD}/src/core.sh || ! -f ${PWD}/$is_core.sh ]] && {
+            [[ ! -f $PWD/src/core.sh || ! -f $PWD/src/public-ip.sh || ! -f $PWD/$is_core.sh ]] && {
                 err "当前目录 (${PWD}) 非完整的脚本目录."
             }
             local_install=1
@@ -336,7 +282,7 @@ pass_args() {
 
 # exit and remove tmpdir
 exit_and_del_tmpdir() {
-    rm -rf $tmpdir
+    rm -rf -- "$tmpdir"
     [[ ! $1 ]] && {
         msg err "哦豁.."
         msg err "安装过程出现错误..."
@@ -344,7 +290,7 @@ exit_and_del_tmpdir() {
         echo
         exit 1
     }
-    exit
+    exit 0
 }
 
 # remove sb alias and symlink
@@ -352,7 +298,7 @@ remove_sb_alias() {
     # Remove alias from .bashrc
     sed -i '/alias sb=/d' /root/.bashrc 2>/dev/null
     # Remove symlink
-    rm -f ${is_sh_bin/$is_core/sb} 2>/dev/null
+    rm -f "${is_sh_bin%/*}/sb" 2>/dev/null
 }
 
 # main
@@ -364,7 +310,7 @@ main() {
     }
 
     # check parameters
-    [[ $# -gt 0 ]] && pass_args $@
+    [[ $# -gt 0 ]] && pass_args "$@"
 
     # show welcome msg
     clear
@@ -375,113 +321,94 @@ main() {
     # start installing...
     msg warn "开始安装..."
     [[ $is_core_ver ]] && msg warn "${is_core_name} 版本: ${yellow}$is_core_ver${none}"
-    [[ $proxy ]] && msg warn "使用代理: ${yellow}$proxy${none}"
-    
-    # Remove sb alias and symlink during installation
-    remove_sb_alias
-    
-    # create tmpdir
-    mkdir -p $tmpdir
-    # if is_core_file, copy file
-    [[ $is_core_file ]] && {
-        cp -f $is_core_file $is_core_ok
-        msg warn "${yellow}${is_core_name} 文件使用 > $is_core_file${none}"
-    }
-    # local dir install sh script
-    [[ $local_install ]] && {
-        >$is_sh_ok
-        msg warn "${yellow}本地获取安装脚本 > $PWD ${none}"
-    }
+    if [[ $proxy ]]; then
+        msg warn "使用代理: ${yellow}$proxy${none}"
+        export https_proxy=$proxy
+    fi
 
-    timedatectl set-ntp true &>/dev/null
-    [[ $? != 0 ]] && {
-        is_ntp_on=1
-    }
+    local tmpdir install_log=/tmp/sb_install.log core_archive script_archive jq_file sh_src_dir core_src_dir
+    tmpdir=$(mktemp -d) || err "无法创建安装临时目录."
+    core_archive=$tmpdir/core.tar.gz
+    script_archive=$tmpdir/code.tar.gz
+    jq_file=$tmpdir/jq
 
     # install dependent pkg with progress
     echo -e "\n${yellow}安装依赖包...${none}"
-    install_pkg $is_pkg
+    install_pkg "${is_pkg[@]}" || exit_and_del_tmpdir
 
     # jq
-    if [[ $(type -P jq) ]]; then
-        >$is_jq_ok
-    else
-        jq_not_found=1
+    if ! jq --version >/dev/null 2>&1; then
+        if ! download jq || ! mv -f -- "$jq_file" /usr/bin/jq || ! chmod +x /usr/bin/jq; then
+            msg err "无法安装 jq."
+            exit_and_del_tmpdir
+        fi
+        hash -r
+        if ! jq --version >/dev/null; then
+            msg err "安装后的 jq 无法运行."
+            exit_and_del_tmpdir
+        fi
     fi
-    
-    # Download files with progress display
-    [[ ! $is_core_file ]] && {
-        echo -e "\n${yellow}下载 ${is_core_name}...${none}"
-        download core
-    }
-    [[ ! $local_install ]] && {
-        echo -e "\n${yellow}下载 ${is_core_name} 脚本...${none}"
-        download sh
-    }
-    [[ $jq_not_found ]] && {
-        echo -e "\n${yellow}下载 jq...${none}"
-        download jq
-    }
-    
-    get_ip
 
-    # check background tasks status
+    if [[ $is_core_file ]]; then
+        core_archive=$is_core_file
+        msg warn "${yellow}${is_core_name} 文件使用 > $is_core_file${none}"
+    else
+        download core || exit_and_del_tmpdir
+    fi
+    if [[ $local_install ]]; then
+        sh_src_dir=$PWD
+        msg warn "${yellow}本地获取安装脚本 > $sh_src_dir${none}"
+    else
+        download sh || exit_and_del_tmpdir
+        sh_src_dir=$tmpdir/sh
+    fi
     check_status
 
-    # test $is_core_file
-    if [[ $is_core_file ]]; then
-        mkdir -p $tmpdir/testzip
-        tar zxf $is_core_ok --strip-components 1 -C $tmpdir/testzip 2>&1 | tee -a /tmp/sb_install.log
-        [[ $? != 0 ]] && {
-            msg err "${is_core_name} 文件无法通过测试."
-            exit_and_del_tmpdir
-        }
-        [[ ! -f $tmpdir/testzip/$is_core ]] && {
-            msg err "${is_core_name} 文件无法通过测试."
-            exit_and_del_tmpdir
-        }
+    if [[ ! $local_install ]]; then
+        msg warn "解压脚本文件..."
+        mkdir -p -- "$sh_src_dir" || exit_and_del_tmpdir
+        tar zxf "$script_archive" -C "$sh_src_dir" 2>&1 | tee -a "$install_log"
+        (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
     fi
+    if [[ ! -f $sh_src_dir/src/public-ip.sh || ! -f $sh_src_dir/src/core.sh || ! -f $sh_src_dir/$is_core.sh ]]; then
+        msg err "脚本包不完整。"
+        exit_and_del_tmpdir
+    fi
+    . "$sh_src_dir/src/public-ip.sh" || exit_and_del_tmpdir
 
-    # get server ip.
-    [[ ! $ip ]] && {
+    msg warn "正在获取公网 IP..."
+    if ! get_ip_dual; then
         msg err "获取服务器 IP 失败."
         exit_and_del_tmpdir
-    }
-
-    # create sh dir...
-    mkdir -p $is_sh_dir
-
-    # copy sh file or unzip sh zip file.
-    if [[ $local_install ]]; then
-        cp -rf $PWD/* $is_sh_dir 2>&1 | tee -a /tmp/sb_install.log
-    else
-        echo -e "\n${yellow}解压脚本文件...${none}"
-        tar zxf $is_sh_ok -C $is_sh_dir 2>&1 | tee -a /tmp/sb_install.log
     fi
 
-    # create core bin dir
-    mkdir -p $is_core_dir/bin
-    # copy core file or unzip core zip file
-    if [[ $is_core_file ]]; then
-        cp -rf $tmpdir/testzip/* $is_core_dir/bin 2>&1 | tee -a /tmp/sb_install.log
-    else
-        echo -e "\n${yellow}解压 ${is_core_name} 核心文件...${none}"
-        tar zxf $is_core_ok --strip-components 1 -C $is_core_dir/bin 2>&1 | tee -a /tmp/sb_install.log
+    core_src_dir=$tmpdir/core
+    mkdir -p -- "$core_src_dir" || exit_and_del_tmpdir
+    msg warn "解压 ${is_core_name} 核心文件..."
+    tar zxf "$core_archive" --strip-components 1 -C "$core_src_dir" 2>&1 | tee -a "$install_log"
+    if (( PIPESTATUS[0] != 0 )) || [[ ! -f $core_src_dir/$is_core ]]; then
+        msg err "${is_core_name} 文件无法通过测试."
+        exit_and_del_tmpdir
     fi
+
+    timedatectl set-ntp true &>/dev/null || is_ntp_on=1
+    mkdir -p -- "$is_sh_dir" "$is_core_dir/bin" || exit_and_del_tmpdir
+    cp -rf -- "$sh_src_dir"/* "$is_sh_dir" 2>&1 | tee -a "$install_log"
+    (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
+    cp -rf -- "$core_src_dir"/* "$is_core_dir/bin" 2>&1 | tee -a "$install_log"
+    (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
 
     # add alias
+    remove_sb_alias
     echo "alias sb=$is_sh_bin" >>/root/.bashrc
     echo "alias $is_core=$is_sh_bin" >>/root/.bashrc
 
     # core command
-    ln -sf $is_sh_dir/$is_core.sh $is_sh_bin
-    ln -sf $is_sh_dir/$is_core.sh ${is_sh_bin/$is_core/sb}
-
-    # jq
-    [[ $jq_not_found ]] && mv -f $is_jq_ok /usr/bin/jq
+    ln -sf "$is_sh_dir/$is_core.sh" "$is_sh_bin" || exit_and_del_tmpdir
+    ln -sf "$is_sh_dir/$is_core.sh" "${is_sh_bin%/*}/sb" || exit_and_del_tmpdir
 
     # chmod
-    chmod +x $is_core_bin $is_sh_bin /usr/bin/jq ${is_sh_bin/$is_core/sb}
+    chmod +x "$is_core_bin" "$is_sh_bin" "${is_sh_bin%/*}/sb" || exit_and_del_tmpdir
 
     # create log dir
     mkdir -p $is_log_dir
@@ -490,19 +417,20 @@ main() {
     msg ok "生成配置文件..."
 
     # create systemd service
-    load systemd.sh
+    load systemd.sh || exit_and_del_tmpdir
     is_new_install=1
-    install_service $is_core 2>&1 | tee -a /tmp/sb_install.log
+    install_service "$is_core" 2>&1 | tee -a "$install_log"
+    (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
 
     # create condf dir
     mkdir -p $is_conf_dir
 
-    load core.sh
+    load core.sh || exit_and_del_tmpdir
     # create a reality config
-    add reality
+    add reality || exit_and_del_tmpdir
     # remove tmp dir and exit.
     exit_and_del_tmpdir ok
 }
 
 # start.
-main $@
+main "$@"

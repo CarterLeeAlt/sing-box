@@ -51,13 +51,15 @@ dns_set() {
     fi
     is_dns_use_bak=$is_dns_use
     if [[ $is_dns_use == "none" ]]; then
-        cat <<<$(jq '.dns={}' $is_config_json) >$is_config_json
+        update_config_json '.dns={}' || return 1
     else
         if [[ $is_dns_new ]]; then
             dns_set_server $is_dns_use
-            cat <<<$(jq '.dns.servers=[{type:"'$is_dns_type'",server:"'$is_dns_use'",domain_resolver:"local"},{tag:"local",type:"local"}]' $is_config_json) >$is_config_json
+            update_config_json --arg type "$is_dns_type" --arg server "$is_dns_use" \
+                '.dns.servers=[{type:$type,server:$server,domain_resolver:"local"},{tag:"local",type:"local"}]' || return 1
         else
-            cat <<<$(jq '.dns.servers=[{address:"'$is_dns_use'",address_resolver:"local"},{tag:"local",address:"local"}]' $is_config_json) >$is_config_json
+            update_config_json --arg server "$is_dns_use" \
+                '.dns.servers=[{address:$server,address_resolver:"local"},{tag:"local",address:"local"}]' || return 1
         fi
     fi
     manage restart &

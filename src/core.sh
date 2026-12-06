@@ -115,52 +115,8 @@ get_uuid() {
     tmp_uuid=$(cat /proc/sys/kernel/random/uuid)
 }
 
-# get server ip
-get_ip() {
-    # 1. 定义 API 列表，包含你要求的 Cloudflare 接口和原本的 JSON 接口
-    # 优先使用 Cloudflare 接口，因为它们的响应最快且最稳定
-    local api_endpoints=(
-        "https://one.one.one.one/cdn-cgi/trace"
-        "https://cloudflare.com/cdn-cgi/trace"
-        "https://api-ipv4.ip.sb/geoip"
-        "https://api.ipapi.is"
-        "https://myip.ipip.net/json"
-        "https://ifconfig.co/json"
-        "https://ipapi.co/json"
-    )
-
-    local response
-    local extracted_ip
-
-    for api in "${api_endpoints[@]}"; do
-        # 2. 增加 5 秒超时限制，防止在“更改配置”时无限期卡住
-        response=$(_wget -4 -qO- --timeout=5 --tries=1 "$api" 2>/dev/null)
-        
-        if [[ -n "$response" ]]; then
-            # 3. 判断响应格式：如果是 Cloudflare 的 trace 格式，提取 ip= 之后的内容
-            if echo "$response" | grep -q "ip="; then
-                extracted_ip=$(echo "$response" | grep "ip=" | cut -d= -f2)
-            # 4. 如果是普通的 JSON 格式，使用 jq 解析
-            else
-                extracted_ip=$(echo "$response" | jq -r '.ip // .query // .address // .ip_address' 2>/dev/null)
-            fi
-
-            # 5. 最终验证并导出变量
-            if [[ -n "$extracted_ip" && "$extracted_ip" != "null" ]]; then
-                # 使用 export ip=xxx 格式，确保与脚本后续逻辑兼容
-                export ip="$extracted_ip"
-                return 0
-            fi
-        fi
-        sleep 0.5
-    done
-
-    # 如果全部失败，清空变量防止残留旧数据
-    export ip=""
-    return 1
-}
-
 get_port() {
+    load_used_ports
     is_count=0
     while :; do
         ((is_count++))
@@ -168,7 +124,9 @@ get_port() {
             err "自动获取可用端口失败次数达到 233 次, 请检查端口占用情况."
         fi
         tmp_port=$(shuf -i 445-65535 -n 1)
-        [[ ! $(is_test port_used $tmp_port) && $tmp_port != $port ]] && break
+        if [[ $tmp_port != "$port" ]] && ! is_test port_used "$tmp_port"; then
+            break
+        fi
     done
 }
 
@@ -179,17 +137,10 @@ get_pbk() {
 }
 
 show_list() {
-    PS3=''
-    COLUMNS=1
-    select i in "$@"; do echo; done &
-    wait
-    # i=0
-    # for v in "$@"; do
-    #     ((i++))
-    #     echo "$i) $v"
-    # done
-    # echo
-
+    local index=0 item
+    for item in "$@"; do
+        printf '%d) %s\n' "$((++index))" "$item"
+    done
 }
 
 is_test() {
@@ -203,7 +154,7 @@ is_test() {
         fi
         ;;
     port_used)
-        [[ $(is_port_used $2) && ! $is_cant_test_port ]] && echo ok
+        is_port_used "$2"
         ;;
     domain)
         echo $2 | grep -E -i '^\w(\w|\-|\.)?+\.\w+$'
@@ -218,21 +169,25 @@ is_test() {
 
 }
 
+load_used_ports() {
+    [[ $is_used_port_loaded ]] && return 0
+    is_used_port_loaded=1
+    is_used_port=
+    local sockets local_column
+    if command -v ss >/dev/null && sockets=$(ss -tuln 2>/dev/null); then
+        local_column=5
+    elif command -v netstat >/dev/null && sockets=$(netstat -tuln 2>/dev/null); then
+        local_column=4
+    else
+        is_cant_test_port=1
+        warn "无法检测端口是否可用，请安装 ss 或 netstat。" >&2
+        return 0
+    fi
+    is_used_port=$(awk -v column="$local_column" '$column ~ /:[0-9]+$/ {sub(/^.*:/, "", $column); print $column}' <<<"$sockets")
+}
+
 is_port_used() {
-    if [[ $(type -P netstat) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(netstat -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
-    fi
-    if [[ $(type -P ss) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(ss -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
-    fi
-    is_cant_test_port=1
- 
-    msg "$is_warn 无法检测端口是否可用."
-    msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+    [[ ! $is_cant_test_port && $'\n'$is_used_port$'\n' == *$'\n'"$1"$'\n'* && $1 ]]
 }
 
 # ask input a string or pick a option for list.
@@ -291,7 +246,7 @@ ask() {
     [[ $is_tmp_list ]] && show_list "${is_tmp_list[@]}"
     while :; do
         echo -ne $is_opt_input_msg
-        read REPLY
+        read -r REPLY || [[ -n $REPLY ]] || exit 0
         [[ ! $REPLY && $is_emtpy_exit ]] && exit
         [[ ! $REPLY && $is_default_arg ]] && export $is_ask_set=$is_default_arg && break
         [[ "$REPLY" == "${is_str}2${is_get}3${is_opt}3" && $is_ask_set == 'is_main_pick' ]] && {
@@ -303,9 +258,12 @@ ask() {
                     msg "$is_err 请输入正确的端口, 可选(1-65535)"
                     continue
                 }
-                if [[ $(is_test port_used $REPLY) && $is_ask_set != 'door_port' ]]; then
-                    msg "$is_err 无法使用 ($REPLY) 端口."
-                    continue
+                if [[ $is_ask_set != 'door_port' ]]; then
+                    load_used_ports
+                    if is_test port_used "$REPLY"; then
+                        msg "$is_err 无法使用 ($REPLY) 端口."
+                        continue
+                    fi
                 fi
             }
             [[ $(grep path <<<$is_ask_set) && ! $(is_test path "$REPLY") ]] && {
@@ -362,10 +320,29 @@ create() {
             msg
             return
         }
-        # del old file
-        [[ $is_config_file ]] && is_no_del_msg=1 && del $is_config_file
-        # save json to file
-        cat <<<$is_new_json >$is_json_file
+        is_config_saved=
+        if [[ ! $is_new_json ]] || ! jq -e 'type == "object"' <<<"$is_new_json" >/dev/null 2>&1; then
+            err "生成配置文件失败: $is_config_name"
+            return 1
+        fi
+        local tmp_json
+        tmp_json=$(mktemp "${is_conf_dir}/.tmp.XXXXXX") || {
+            err "无法写入配置文件: $is_json_file"
+            return 1
+        }
+        if ! printf '%s\n' "$is_new_json" >"$tmp_json" || [[ ! -s $tmp_json ]]; then
+            rm -f -- "$tmp_json"
+            err "无法写入配置文件: $is_json_file"
+            return 1
+        fi
+        # save json to file (atomic overwrite if same name; delete old file only after new file succeeds)
+        if [[ -d $is_json_file ]] || ! mv -fT -- "$tmp_json" "$is_json_file"; then
+            rm -f -- "$tmp_json"
+            err "无法保存配置文件: $is_json_file"
+            return 1
+        fi
+        [[ $is_config_file && $is_config_file != "$is_config_name" ]] && is_no_del_msg=1 && del $is_config_file
+        is_config_saved=1
         if [[ $is_new_install ]]; then
             # config.json
             create config.json
@@ -466,6 +443,8 @@ change() {
         esac
     fi
     [[ $is_try_change ]] && return
+    local previous_ip_guard=$is_dont_get_ip
+    local is_dont_get_ip=1
     [[ $is_dont_auto_exit ]] && {
         get info $1
     } || {
@@ -479,6 +458,7 @@ change() {
         info $1
         [[ $is_auto_get_config ]] && msg "\n自动选择: $is_config_file"
     }
+    is_dont_get_ip=$previous_ip_guard
     is_old_net=$net
     [[ $is_tcp_http ]] && net=http
     [[ $host ]] && net=$is_protocol-$net-tls
@@ -507,7 +487,10 @@ change() {
         [[ $host && ! $is_caddy || $is_no_auto_tls ]] && err "($is_config_file) 不支持更改端口, 因为没啥意义."
         if [[ $is_new_port && ! $is_auto ]]; then
             [[ ! $(is_test port $is_new_port) ]] && err "请输入正确的端口, 可选(1-65535)"
-            [[ $is_new_port != 443 && $(is_test port_used $is_new_port) ]] && err "无法使用 ($is_new_port) 端口"
+            if [[ $is_new_port != 443 ]]; then
+                load_used_ports
+                is_test port_used "$is_new_port" && err "无法使用 ($is_new_port) 端口"
+            fi
         fi
         [[ $is_auto ]] && get_port && is_new_port=$tmp_port
         [[ ! $is_new_port ]] && ask string is_new_port "请输入新端口:"
@@ -673,7 +656,7 @@ change() {
 # delete config.
 del() {
     # dont get ip
-    is_dont_get_ip=1
+    local is_dont_get_ip=1
     [[ $is_conf_dir_empty ]] && return # not found any json file.
     # get a config file
     [[ ! $is_config_file ]] && get info $1
@@ -702,7 +685,6 @@ del() {
         warn "当前配置目录为空! 因为你刚刚删除了最后一个配置文件."
         is_conf_dir_empty=1
     fi
-    unset is_dont_get_ip
     [[ $is_dont_auto_exit ]] && unset is_config_file
 }
 
@@ -714,9 +696,10 @@ uninstall() {
     else
         ask string y "是否卸载 ${is_core_name}? [y]:"
     fi
+    msg "正在停止服务..."
     manage stop &>/dev/null
     manage disable &>/dev/null
-    rm -rf $is_core_dir $is_log_dir $is_sh_bin ${is_sh_bin/$is_core/sb} /lib/systemd/system/$is_core.service
+    rm -rf "$is_core_dir" "$is_log_dir" "$is_sh_bin" "${is_sh_bin%/*}/sb" "/lib/systemd/system/$is_core.service"
     sed -i "/alias $is_core=/d" /root/.bashrc
     # uninstall caddy; 2 is ask result
     if [[ $REPLY == '2' ]]; then
@@ -736,7 +719,9 @@ uninstall() {
 
 # manage run status
 manage() {
+    is_run_fail=
     [[ $is_dont_auto_exit ]] && return
+    local is_do is_do_msg is_do_name is_do_name_msg is_test_run attempt
     case $1 in
     1 | start)
         is_do=start
@@ -760,29 +745,79 @@ manage() {
     case $2 in
     caddy)
         is_do_name=$2
-        is_run_bin=$is_caddy_bin
         is_do_name_msg=Caddy
         ;;
     *)
         is_do_name=$is_core
-        is_run_bin=$is_core_bin
         is_do_name_msg=$is_core_name
         ;;
     esac
-    systemctl $is_do $is_do_name
-    [[ $is_test_run && ! $is_new_install ]] && {
-        sleep 2
-        if [[ ! $(pgrep -f $is_run_bin) ]]; then
-            is_run_fail=${is_do_name_msg,,}
-            [[ ! $is_no_manage_msg ]] && {
-                msg
-                warn "($is_do_msg) $is_do_name_msg 失败"
-                _yellow "检测到运行失败, 自动执行测试运行."
-                get test-run
-                _yellow "测试结束, 请按 Enter 退出."
-            }
+    if systemctl "$is_do" "$is_do_name"; then
+        [[ $is_test_run && ! $is_new_install ]] || return 0
+        local line pid1 pid2 restarts1 restarts2 has_restarts1 has_restarts2
+        for ((attempt = 0; attempt <= 10; attempt++)); do
+            if systemctl is-active --quiet "$is_do_name"; then
+                if [[ $is_do_name == caddy ]]; then
+                    return 0
+                fi
+                pid1= restarts1= has_restarts1=0
+                while IFS= read -r line; do
+                    case $line in
+                    MainPID=*) pid1=${line#*=} ;;
+                    NRestarts=*) restarts1=${line#*=}; has_restarts1=1 ;;
+                    esac
+                done < <(systemctl show -p MainPID -p NRestarts "$is_do_name" 2>/dev/null)
+                sleep 0.5
+                if systemctl is-active --quiet "$is_do_name"; then
+                    pid2= restarts2= has_restarts2=0
+                    while IFS= read -r line; do
+                        case $line in
+                        MainPID=*) pid2=${line#*=} ;;
+                        NRestarts=*) restarts2=${line#*=}; has_restarts2=1 ;;
+                        esac
+                    done < <(systemctl show -p MainPID -p NRestarts "$is_do_name" 2>/dev/null)
+                    if [[ $pid1 =~ ^[1-9][0-9]*$ && $pid2 == "$pid1" ]] &&
+                        (( !has_restarts1 && !has_restarts2 || (has_restarts1 && has_restarts2) )) &&
+                        [[ ( ! $restarts1 && ! $restarts2 ) || ( $restarts1 =~ ^[0-9]+$ && $restarts2 == "$restarts1" ) ]]; then
+                        return 0
+                    fi
+                fi
+                break
+            fi
+            (( attempt == 10 )) || sleep 0.2
+        done
+    fi
+    is_run_fail=$is_do_name
+    if [[ ! $is_no_manage_msg ]]; then
+        warn "($is_do_msg) $is_do_name_msg 失败"
+        [[ ! $is_test_run ]] || show_service_failure "$is_do_name"
+    fi
+    return 1
+}
+
+show_service_failure() {
+    _yellow "正在校验配置并查看 $1 服务日志..."
+    if [[ $1 == caddy ]]; then
+        "$is_caddy_bin" validate --config "$is_caddyfile"
+    else
+        "$is_core_bin" check -c "$is_config_json" -C "$is_conf_dir"
+    fi
+    journalctl -u "$1" -n 30 --no-pager
+}
+
+update_config_json() {
+    local target temporary
+    target=$(readlink -f -- "$is_config_json" 2>/dev/null) || target=$is_config_json
+    if temporary=$(mktemp "${target}.XXXXXX"); then
+        if cp -p -- "$target" "$temporary" &&
+            jq "$@" "$target" >"$temporary" && [[ -s $temporary ]] &&
+            mv -f -- "$temporary" "$target"; then
+            return 0
         fi
-    }
+        rm -f -- "$temporary"
+    fi
+    err "无法更新配置文件: $is_config_json" >&2
+    return 1
 }
 
 # add a config
@@ -909,6 +944,7 @@ add() {
         err "$is_new_protocol 不支持手动配置 tls."
     fi
 
+    local prev_host=$host
     # prefer args.
     if [[ $2 ]]; then
         for v in is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port; do
@@ -919,9 +955,10 @@ add() {
             [[ ! $(is_test port ${is_use_port}) ]] && {
                 err "($is_use_port) 不是一个有效的端口. $is_err_tips"
             }
-            [[ $(is_test port_used $is_use_port) && ! $is_gen ]] && {
-                err "无法使用 ($is_use_port) 端口. $is_err_tips"
-            }
+            if [[ ! $is_gen ]]; then
+                load_used_ports
+                is_test port_used "$is_use_port" && err "无法使用 ($is_use_port) 端口. $is_err_tips"
+            fi
             port=$is_use_port
         fi
         if [[ $is_use_door_port ]]; then
@@ -970,9 +1007,11 @@ add() {
     if [[ $is_use_tls ]]; then
         if [[ ! $is_no_auto_tls && ! $is_caddy && ! $is_gen && ! $is_dont_test_host ]]; then
             # test auto tls
-            [[ $(is_test port_used 80) || $(is_test port_used 443) ]] && {
+            load_used_ports
+            if is_test port_used 80 || is_test port_used 443; then
                 get_port
                 is_http_port=$tmp_port
+                is_used_port="${is_used_port:+$is_used_port$'\n'}$is_http_port"
                 get_port
                 is_https_port=$tmp_port
                 warn "端口 (80 或 443) 已经被占用, 你也可以考虑使用 no-auto-tls"
@@ -980,13 +1019,15 @@ add() {
                 msg "\n Caddy 将使用非标准端口实现自动配置 TLS, HTTP:$is_http_port HTTPS:$is_https_port\n"
                 msg "请确定是否继续???"
                 pause
-            }
+            fi
             is_install_caddy=1
         fi
         # set host
         [[ ! $host ]] && ask string host "请输入域名:"
-        # test host dns
-        get host-test
+        # test host dns (skip only when keeping existing domain unchanged during change)
+        if [[ ! $is_change || $old_host || $is_set_new_protocol || $host != "$prev_host" ]]; then
+            get host-test || return 1
+        fi
     else
         # for main menu start, dont auto create args
         if [[ $is_main_start ]]; then
@@ -1044,11 +1085,11 @@ add() {
 
     # install caddy
     if [[ $is_install_caddy ]]; then
-        get install-caddy
+        get install-caddy || return 1
     fi
 
     # create json
-    create server $is_new_protocol
+    create server "$is_new_protocol" || return 1
 
     # show config info.
     info
@@ -1060,14 +1101,17 @@ get() {
     case $1 in
     addr)
         is_addr=$host
-        [[ ! $is_addr ]] && {
-            get_ip
+        if [[ ! $is_addr ]]; then
+            if ! get_ip || [[ ! $ip ]]; then
+                err "获取服务器公网 IP 失败, 请检查网络连接." >&2
+                return 1
+            fi
             is_addr=$ip
-            [[ $(grep ":" <<<$ip) ]] && is_addr="[$ip]"
-        }
+            [[ $ip == *:* ]] && is_addr="[$ip]"
+        fi
+        return 0
         ;;
     new)
-        [[ ! $host ]] && get_ip
         [[ ! $port ]] && get_port && port=$tmp_port
         [[ ! $uuid ]] && get_uuid && uuid=$tmp_uuid
         ;;
@@ -1123,7 +1167,6 @@ get() {
         fi
         ;;
     protocol)
-        get addr # get host or server ip
         is_lower=${2,,}
         net=
         is_users="users:[{uuid:\"$uuid\"}]"
@@ -1225,19 +1268,29 @@ get() {
         json_str="$is_users,$is_json_add"
         ;;
     host-test) # test host dns record; for auto *tls required.
-        [[ $is_no_auto_tls || $is_gen || $is_dont_test_host ]] && return
-        get_ip
-        get ping
-        if [[ ! $(grep $ip <<<$is_host_dns) ]]; then
+        [[ $is_no_auto_tls || $is_gen || $is_dont_test_host ]] && return 0
+        if ! get_ip || [[ ! $ip ]]; then
+            err "获取服务器公网 IP 失败, 请检查网络连接." >&2
+            return 1
+        fi
+        local dns_status=0
+        get ping || dns_status=$?
+        if (( dns_status == 1 )); then
             msg "\n请将 ($(_red_bg $host)) 解析到 ($(_red_bg $ip))"
             msg "\n如果使用 Cloudflare, 在 DNS 那; 关闭 (Proxy status / 代理状态), 即是 (DNS only / 仅限 DNS)"
             ask string y "我已经确定解析 [y]:"
-            get ping
-            if [[ ! $(grep $ip <<<$is_host_dns) ]]; then
-                _cyan "\n测试结果: $is_host_dns"
-                err "域名 ($host) 没有解析到 ($ip)"
-            fi
+            dns_status=0
+            get ping || dns_status=$?
         fi
+        case $dns_status in
+        0) return 0 ;;
+        1)
+            _cyan "\n测试结果: $is_host_dns"
+            err "域名 ($host) 没有解析到 ($ip)"
+            ;;
+        *) err "域名 ($host) 的 DNS 网络查询失败，请检查网络连接及返回结果." >&2 ;;
+        esac
+        return 1
         ;;
     ssss | ss2022)
         if [[ $(grep 128 <<<$ss_method) ]]; then
@@ -1247,19 +1300,90 @@ get() {
         fi
         ;;
     ping)
-        # is_ip_type="-4"
-        # [[ $(grep ":" <<<$ip) ]] && is_ip_type="-6"
-        # is_host_dns=$(ping $host $is_ip_type -c 1 -W 2 | head -1)
-        is_dns_type="a"
-        [[ $(grep ":" <<<$ip) ]] && is_dns_type="aaaa"
-        is_host_dns=$(_wget -qO- --header="accept: application/dns-json" "https://one.one.one.one/dns-query?name=$host&type=$is_dns_type")
+        msg "正在校验域名解析..."
+        local dns_type=A record_type=1 dns_url expected_ip ans_data norm_ans
+        if is_valid_public_ipv6 "$ip"; then
+            dns_type=AAAA
+            record_type=28
+            expected_ip=$(normalize_ipv6 "$ip") || return 2
+        elif is_valid_public_ipv4 "$ip"; then
+            expected_ip=$ip
+        else
+            return 2
+        fi
+        [[ $host =~ ^[[:alnum:]_.-]+$ ]] || return 2
+        dns_url="https://one.one.one.one/dns-query?name=$host&type=$dns_type"
+        local doh_file parsed_doh first_line
+        doh_file=$(mktemp) || return 2
+        if command -v curl >/dev/null 2>&1; then
+            if ! _run_with_timeout 9 curl -fsSL --connect-timeout 2 --max-time 4 --retry 1 -H 'accept: application/dns-json' -o "$doh_file" "$dns_url"; then
+                rm -f -- "$doh_file"
+                return 2
+            fi
+        else
+            if ! _run_with_timeout 9 wget -q --dns-timeout=3 --connect-timeout=3 --read-timeout=3 --tries=2 --header='accept: application/dns-json' -O "$doh_file" "$dns_url"; then
+                rm -f -- "$doh_file"
+                return 2
+            fi
+        fi
+        if [[ ! -s $doh_file ]] || [[ $(tr -dc '\0' <"$doh_file" | wc -c) -gt 0 ]]; then
+            rm -f -- "$doh_file"
+            return 2
+        fi
+        is_host_dns=$(<"$doh_file")
+        parsed_doh=$(jq -ser --argjson type "$record_type" '
+            select(length == 1) | .[0]
+            | select(type == "object" and (.Status | type) == "number")
+            | if .Status == 0 then
+                  if (has("Answer") | not) or (.Answer == null) then
+                      "OK"
+                  elif (.Answer | type) == "array" then
+                      "OK",
+                      (.Answer[]
+                       | select(type == "object" and (.type | type) == "number" and .type == $type)
+                       | select((.data | type) == "string" and (.data | explode | all(. >= 32 and . != 127)))
+                       | "ANS:" + .data)
+                  else
+                      error("invalid Answer type")
+                  end
+              elif .Status == 3 then
+                  "NXDOMAIN"
+              else
+                  error("resolver error")
+              end
+        ' "$doh_file" 2>/dev/null)
+        local jq_rc=$?
+        rm -f -- "$doh_file"
+        (( jq_rc == 0 )) || return 2
+        local doh_ok=0
+        while IFS= read -r first_line; do
+            first_line=$(_trim_ip_response "$first_line")
+            if [[ $first_line == OK ]]; then
+                doh_ok=1
+            elif [[ $first_line == NXDOMAIN ]]; then
+                return 1
+            elif (( doh_ok )) && [[ $first_line == ANS:* ]]; then
+                ans_data=${first_line#ANS:}
+                if [[ $dns_type == AAAA ]]; then
+                    norm_ans=$(normalize_ipv6 "$ans_data" 2>/dev/null) || continue
+                    [[ $norm_ans == "$expected_ip" ]] && return 0
+                else
+                    [[ $ans_data == "$expected_ip" ]] && return 0
+                fi
+            fi
+        done <<<"$parsed_doh"
+        return 1
+        return 1
         ;;
     install-caddy)
         _green "\n安装 Caddy 实现自动配置 TLS.\n"
         load download.sh
-        download caddy
+        download caddy || return 1
         load systemd.sh
-        install_service caddy &>/dev/null
+        install_service caddy &>/dev/null || {
+            err "安装 Caddy 服务失败."
+            return 1
+        }
         is_caddy=1
         _green "安装 Caddy 成功.\n"
         ;;
@@ -1269,38 +1393,30 @@ get() {
         bash <<<$is_install_sh
         ;;
     test-run)
-        systemctl list-units --full -all &>/dev/null
-        [[ $? != 0 ]] && {
+        is_run_fail=
+        if ! systemctl show -p LoadState "$is_core" &>/dev/null; then
             _yellow "\n无法执行测试, 请检查 systemctl 状态.\n"
-            return
-        }
-        is_no_manage_msg=1
-        if [[ ! $(pgrep -f $is_core_bin) ]]; then
-            _yellow "\n测试运行 $is_core_name ..\n"
-            manage start &>/dev/null
-            if [[ $is_run_fail == $is_core ]]; then
-                _red "$is_core_name 运行失败信息:"
-                $is_core_bin run -c $is_config_json -C $is_conf_dir
-            else
-                _green "\n测试通过, 已启动 $is_core_name ..\n"
-            fi
-        else
-            _green "\n$is_core_name 正在运行, 跳过测试\n"
+            return 1
         fi
-        if [[ $is_caddy ]]; then
-            if [[ ! $(pgrep -f $is_caddy_bin) ]]; then
-                _yellow "\n测试运行 Caddy ..\n"
-                manage start caddy &>/dev/null
-                if [[ $is_run_fail == 'caddy' ]]; then
-                    _red "Caddy 运行失败信息:"
-                    $is_caddy_bin run --config $is_caddyfile
+        local is_no_manage_msg=1 service service_name failed=0
+        local -a services=("$is_core")
+        [[ $is_caddy ]] && services+=(caddy)
+        for service in "${services[@]}"; do
+            service_name=$is_core_name
+            [[ $service == caddy ]] && service_name=Caddy
+            if systemctl is-active --quiet "$service"; then
+                _green "\n$service_name 正在运行, 跳过测试\n"
+            else
+                _yellow "\n测试运行 $service_name ..\n"
+                if manage start "$service"; then
+                    _green "\n测试通过, 已启动 $service_name ..\n"
                 else
-                    _green "\n测试通过, 已启动 Caddy ..\n"
+                    failed=1
+                    show_service_failure "$service"
                 fi
-            else
-                _green "\nCaddy 正在运行, 跳过测试\n"
             fi
-        fi
+        done
+        return "$failed"
         ;;
     esac
 }
@@ -1310,6 +1426,18 @@ info() {
     if [[ ! $is_protocol ]]; then
         get info $1
     fi
+    if [[ $2 == link || ! ( $is_dont_show_info || $is_gen || $is_dont_auto_exit ) ]]; then
+        if [[ ${is_config_saved-} && ! $host ]]; then
+            if ! get_ip || [[ ! $ip ]]; then
+                warn "配置 ($is_config_name) 已保存并已触发服务重启, 但获取服务器公网 IP 失败, 暂无法生成客户端链接; 请稍后运行 $is_core info 查看."
+                return 0
+            fi
+        fi
+        get addr || return 1
+    else
+        is_addr=$host
+    fi
+    is_url=
     # is_color=$(shuf -i 41-45 -n1)
     is_color=44
     case $net in
@@ -1452,7 +1580,7 @@ footer_msg() {
 # URL or qrcode
 url_qr() {
     is_dont_show_info=1
-    info $2
+    info "$2" link || return 1
     if [[ $is_url ]]; then
         [[ $1 == 'url' ]] && {
             msg "\n------------- $is_config_name & URL 链接 -------------"
@@ -1516,7 +1644,7 @@ update() {
     if [[ $is_new_ver ]]; then
         msg "\n使用自定义版本更新 $is_show_name: $(_green $is_new_ver)\n"
     else
-        get_latest_version $is_update_name
+        get_latest_version "$is_update_name" || return 1
         [[ $is_run_ver == $latest_ver ]] && {
             msg "\n$is_show_name 当前已经是最新版本了.\n"
             exit
@@ -1524,7 +1652,7 @@ update() {
         msg "\n发现 $is_show_name 新版本: $(_green $latest_ver)\n"
         is_new_ver=$latest_ver
     fi
-    download $is_update_name $is_new_ver
+    download "$is_update_name" "$is_new_ver" || return 1
     msg "更新成功, 当前 $is_show_name 版本: $(_green $is_new_ver)\n"
     msg "$(_green 请查看更新说明: https://github.com/$is_update_repo/releases/tag/$is_new_ver)\n"
     [[ $is_update_name != 'sh' ]] && manage restart $is_update_name &
@@ -1534,6 +1662,16 @@ update() {
 is_main_menu() {
     msg "\n------------- $is_core_name script $is_sh_ver by $author -------------"
     msg "$is_core_name $is_core_ver: $is_core_status"
+    if [[ -t 1 ]]; then
+        printf '正在获取公网 IP...'
+        get_ip_dual || :
+        printf '\r\033[K'
+    else
+        msg "正在获取公网 IP..."
+        get_ip_dual || :
+    fi
+    msg "IPv4: ${is_ipv4:-无}"
+    msg "IPv6: ${is_ipv6:-无}"
     msg "群组(Chat): $(msg_ul https://t.me/tg233boy)"
     is_main_start=1
     ask mainmenu
@@ -1689,8 +1827,11 @@ main() {
         info $2
         ;;
     ip)
-        get_ip
-        msg $ip
+        if ! get_ip || [[ ! $ip ]]; then
+            err "获取服务器公网 IP 失败." >&2
+            return 1
+        fi
+        msg "$ip"
         ;;
     in | import)
         load import.sh
