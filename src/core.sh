@@ -169,7 +169,7 @@ get_pbk() {
 show_list() {
     local index=0 item
     for item in "$@"; do
-        printf '%d) %s\n' "$((++index))" "$item"
+        printf '  %2d) %s\n' "$((++index))" "$item"
     done
 }
 
@@ -279,15 +279,15 @@ ask() {
     esac
     [[ ! $opt_msg ]] || msg "$opt_msg"
     if (( ${#options[@]} )); then
-        show_list "${options[@]}"
         if [[ $1 == mainmenu ]]; then
             opt_prompt="请选择 [\e[91m1-${#options[@]}\e[0m]（回车、0 或 q 退出）："
         else
+            show_list "${options[@]}"
             opt_prompt="请选择 [\e[91m1-${#options[@]}\e[0m]（回车、0 或 q 返回）："
         fi
     fi
     while :; do
-        printf '%b' "$opt_prompt"
+        printf '\n%b' "$opt_prompt"
         read -r REPLY || return 1
         [[ $REPLY ]] || return 1
         if (( ${#options[@]} )); then
@@ -881,7 +881,7 @@ _with_optional_conf_lock() {
 }
 
 _uninstall_files() {
-    local remove_caddy=$1 service unit reload_caddy= failed=0
+    local remove_caddy=$1 service unit action output reload_caddy= failed=0
     local -a services=("$is_core") paths=("$is_core_dir" "$is_log_dir" "$is_sh_bin" "${is_sh_bin%/*}/sb")
     if [[ $remove_caddy ]]; then
         services+=(caddy)
@@ -890,14 +890,16 @@ _uninstall_files() {
         paths+=("$is_caddy_conf")
         reload_caddy=1
     fi
-    msg '正在停止服务并清理文件...'
+    printf '\n  正在停止服务并清理文件...\n'
     for service in "${services[@]}"; do
         unit=/lib/systemd/system/$service.service
         if [[ -f $unit ]] || systemctl cat "$service.service" &>/dev/null; then
-            if ! systemctl stop "$service" || ! systemctl disable "$service"; then
-                err "无法停止或禁用 $service 服务。"
-                return 1
-            fi
+            for action in stop disable; do
+                if ! output=$(systemctl "$action" "$service" 2>&1); then
+                    err "无法停止或禁用 $service 服务（systemctl $action）：$output"
+                    return 1
+                fi
+            done
         fi
         paths+=("$unit")
     done
@@ -905,12 +907,12 @@ _uninstall_files() {
         warn '部分安装文件未能删除。'
         failed=1
     fi
-    if ! systemctl daemon-reload; then
-        warn 'systemd 未能重新加载服务单元。'
+    if ! output=$(systemctl daemon-reload 2>&1); then
+        warn "systemd 未能重新加载服务单元：$output"
         failed=1
     fi
-    if [[ $reload_caddy ]] && ! systemctl try-restart caddy; then
-        warn 'Caddy 未能重启以移除已清理的站点。'
+    if [[ $reload_caddy ]] && ! output=$(systemctl try-restart caddy 2>&1); then
+        warn "Caddy 未能重启以移除已清理的站点：$output"
         failed=1
     fi
     _remove_legacy_aliases || failed=1
@@ -930,7 +932,18 @@ uninstall() {
         err '卸载未完成，请检查以上错误。'
         return 1
     }
-    _green '\n卸载完成！'
+    local summary='已停止并禁用 sing-box 服务，已移除受管服务单元、核心、配置、脚本与日志。'
+    if [[ $remove_caddy ]]; then
+        summary='已停止并禁用 sing-box 与 Caddy 服务，已移除受管服务单元、程序、配置、脚本与日志。'
+    elif [[ $is_caddy ]]; then
+        summary+='已清理本脚本管理的 Caddy 站点。'
+    fi
+    printf '\n  %b✓ 卸载完成：%s%b\n' "$green" "$summary" "$none"
+    if [[ -f /etc/sysctl.d/99-bbr.conf ]]; then
+        printf '  系统 BBR 配置已保留（/etc/sysctl.d/99-bbr.conf）。\n'
+    else
+        printf '  未改动系统 BBR 配置。\n'
+    fi
     return 10
 }
 
@@ -1079,7 +1092,7 @@ add() {
         get install-caddy || return 1
     fi
     create server || return 1
-    info
+    [[ $is_new_install ]] || info
 }
 
 _select_protocol() {
@@ -1425,6 +1438,12 @@ _host_dns_matches() (
     return 1
 )
 
+_display_width() {
+    local text=$1 chars=${#1}
+    local LC_ALL=C
+    printf '%d' $(( (${#text} + chars) / 2 ))
+}
+
 # show info
 info() {
     if [[ ! $is_protocol ]]; then
@@ -1432,6 +1451,7 @@ info() {
     fi
     local is_addr=$host is_url= is_color=44 is_insecure is_type is_flow is_net_type is_vmess_url
     local i label spacing user_id url_password share_name="sing-box-${net}-${port}"
+    local separator=----------------------------------------------------
     [[ ! $host ]] || share_name="sing-box-${net}-tls-${host}"
     local -a is_info_show is_info_str
     if [[ ! $is_dont_show_info && ! $host ]]; then
@@ -1551,41 +1571,31 @@ info() {
         is_url="socks://$(printf '%s' "$is_socks_user:$is_socks_pass" | base64 -w 0)@${is_addr}:${port}#$share_name"
         ;;
     esac
-    printf '\n-------------- %s -------------\n' "$is_config_name"
+    local max_label_width=22 label_width pad
+    for ((i = 0; i < ${#is_info_show[@]}; i++)); do
+        label_width=$(_display_width "${info_list[${is_info_show[i]}]}")
+        (( label_width <= max_label_width )) || max_label_width=$label_width
+    done
+    printf '\n%s\n  %s\n%s\n' "$separator" "$is_config_name" "$separator"
     for ((i = 0; i < ${#is_info_show[@]}; i++)); do
         label=${info_list[${is_info_show[i]}]}
-        if [[ ${#label} -eq 11 || ${#label} -ge 13 ]]; then
-            spacing=$'\t'
-        else
-            spacing=$'\t\t'
-        fi
-        printf '%s %s= \e[%sm%s\e[0m\n' "$label" "$spacing" "$is_color" "${is_info_str[i]}"
+        label_width=$(_display_width "$label")
+        pad=$(( max_label_width - label_width + 1 ))
+        printf '  %s%*s= \e[%sm%s\e[0m\n' "$label" "$pad" '' "$is_color" "${is_info_str[i]}"
     done
-    [[ ! $is_dont_show_info ]] || return 0
-    if [[ $is_new_install ]]; then
-        msg '日常管理请运行 sb。'
+    if [[ $is_dont_show_info ]]; then
+        printf '%s\n' "$separator"
+        return 0
     fi
     if [[ $is_url && $is_addr ]]; then
-        msg "------------- ${info_list[12]} -------------"
-        msg "\e[4;${is_color}m${is_url}\e[0m"
+        printf '\n  %s\n  \e[4;%sm%s\e[0m\n' "${info_list[12]}" "$is_color" "$is_url"
         [[ $is_insecure ]] && {
             warn "某些客户端如(V2rayN 等)导入URL需手动将: 跳过证书验证(allowInsecure) 设置为 true, 或打开: 允许不安全的连接"
         }
-        msg '------------- 二维码 -------------'
-        if command -v qrencode >/dev/null; then
-            qrencode -t ANSI "$is_url" || warn '终端二维码生成失败。'
-        else
-            msg '可运行 apt-get install -y qrencode 安装终端二维码工具。'
-        fi
     fi
-    footer_msg
-}
-
-# footer msg
-footer_msg() {
     [[ $is_core_stop && ! $is_config_saved ]] && warn "$is_core_name 当前处于停止状态."
     [[ $is_caddy_stop && $host ]] && warn "Caddy 当前处于停止状态."
-    msg "------------- END -------------"
+    printf '%s\n' "$separator"
 }
 
 # update core, sh, caddy
@@ -1633,10 +1643,10 @@ _refresh_service_status() {
         is_core_ver=$("$is_core_bin" version | awk 'NR == 1 { print $3 }')
     fi
     if systemctl is-active --quiet "$is_core"; then
-        is_core_status=$(_green running)
+        is_core_status=$(_green '● 运行中')
         is_core_stop=
     else
-        is_core_status=$(_red_bg stopped)
+        is_core_status=$(_red '● 已停止')
         is_core_stop=1
     fi
     is_caddy= is_caddy_stop= is_http_port=80 is_https_port=443 is_caddy_https_port=443
@@ -1651,12 +1661,14 @@ _refresh_service_status() {
             is_caddy_https_port=$is_https_port
         fi
         if systemctl is-active --quiet caddy; then
-            is_caddy_status=$(_green running)
+            is_caddy_status=$(_green '● 运行中')
         else
-            is_caddy_status=$(_red_bg stopped)
+            is_caddy_status=$(_red '● 已停止')
             is_caddy_stop=1
         fi
     fi
+    _list_deletable_configs
+    is_node_count=${#is_deletable_configs[@]}
 }
 
 _manage_bg() {
@@ -1677,24 +1689,34 @@ with_conf_lock() (
 )
 
 is_main_menu() {
-    local status bbr_color
+    local status bbr_color core_version version_width
+    local border='====================================================' separator='----------------------------------------------------'
     if [[ -t 1 ]]; then printf '正在获取公网 IP...'; fi
     get_ip_dual || :
     if [[ -t 1 ]]; then printf '\r\033[K'; fi
     while :; do
         _refresh_service_status
-        msg "\n------------- $is_core_name script $is_sh_ver by $author -------------"
-        msg "$is_core_name $is_core_ver: $is_core_status"
-        [[ ! $is_caddy ]] || msg "Caddy $is_caddy_ver: $is_caddy_status"
-        msg "IPv4: ${is_ipv4:-无}"
-        msg "IPv6: ${is_ipv6:-无}"
+        printf '\n%s\n  sing-box 管理脚本 %s          by %s\n%s\n\n' "$border" "$is_sh_ver" "$author" "$border"
+        core_version=${is_core_ver:+v${is_core_ver#v}}
+        version_width=10
+        (( ${#core_version} <= version_width )) || version_width=${#core_version}
+        if [[ $is_caddy ]] && (( ${#is_caddy_ver} > version_width )); then
+            version_width=${#is_caddy_ver}
+        fi
+        printf '  %-9s: %-*s  %s（%d 个节点）\n' sing-box "$version_width" "$core_version" "$is_core_status" "$is_node_count"
+        [[ ! $is_caddy ]] || printf '  %-9s: %-*s  %s\n' Caddy "$version_width" "$is_caddy_ver" "$is_caddy_status"
+        printf '  %-9s: %s\n' IPv4 "${is_ipv4:-无}" IPv6 "${is_ipv6:-无}"
         _bbr_inspect
         case $is_bbr_status in
         ok) bbr_color=$green ;;
         unsupported) bbr_color=$red ;;
         *) bbr_color=$yellow ;;
         esac
-        printf 'BBR: %b%s%b\n' "$bbr_color" "$is_bbr_summary" "$none"
+        printf '  %-9s: %b%s%b\n' BBR "$bbr_color" "$is_bbr_summary" "$none"
+        printf '\n%s\n  节点管理\n' "$separator"
+        printf '   1) %s       2) %s\n   3) %s       4) %s\n' "${mainmenu[@]:0:4}"
+        printf '\n  服务与维护\n   5) %s       6) %s           7) %s\n' "${mainmenu[@]:4:3}"
+        printf '\n  工具与帮助\n   8) %s           9) %s          10) %s\n%s\n' "${mainmenu[@]:7:3}" "$separator"
         ask mainmenu || return 0
         trap ':' INT
         _main_menu_action "$REPLY"

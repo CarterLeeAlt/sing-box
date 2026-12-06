@@ -215,7 +215,13 @@ _bbr_inspect() {
         is_bbr_status=off
         is_bbr_summary="未开启（当前算法 ${is_bbr_curr_cc:-不可读}）"
     fi
-    printf -v is_bbr_detail '%s\n' "$is_bbr_summary" "${issues[@]}"
+    local detail_heading=$is_bbr_summary
+    if [[ $is_bbr_status == needs_repair ]]; then
+        detail_heading=需修复
+    elif [[ $is_bbr_status == unsupported && $is_bbr_curr_cc == bbr ]]; then
+        detail_heading='不支持修复（/proc/sys 只读或不可写）'
+    fi
+    printf -v is_bbr_detail '%s\n' "$detail_heading" "${issues[@]}"
     is_bbr_detail=${is_bbr_detail%$'\n'}
 }
 
@@ -273,8 +279,9 @@ _bbr_rollback() {
 
 _bbr_enable_and_repair() {
     local output target managed qdisc_file=$BBR_PROC_ROOT/sys/net/core/default_qdisc
-    local backup_dir index mode apply_ok=0 verification_detail
+    local backup_dir index mode apply_ok=0 verification_detail quiet=0 module_error= system_error=
     local -a targets
+    [[ ${1-} != --quiet ]] || quiet=1
     _bbr_inspect
     managed=$is_bbr_managed_file
     if [[ ! $managed ]]; then
@@ -285,20 +292,33 @@ _bbr_enable_and_repair() {
         printf 'BBR %s，无需修改。\n' "$is_bbr_summary"
         return 0
     fi
-    printf 'BBR %s\n' "$is_bbr_detail"
+    if (( !quiet )); then
+        printf 'BBR %s\n' "$is_bbr_detail"
+    fi
+    if [[ $is_bbr_status == unsupported ]]; then
+        (( !quiet )) || printf 'BBR %s\n' "$is_bbr_detail" >&2
+        return 2
+    fi
     if ! command -v sysctl >/dev/null; then
+        (( !quiet )) || printf 'BBR %s\n' "$is_bbr_detail" >&2
         printf '缺少 sysctl 命令（请安装 procps）\n' >&2
         return 1
     fi
-    [[ $is_bbr_status != unsupported ]] || return 2
-    (( ${#is_bbr_scan_errors[@]} == 0 )) || return 1
+    if (( ${#is_bbr_scan_errors[@]} )); then
+        (( !quiet )) || printf 'BBR %s\n' "$is_bbr_detail" >&2
+        return 1
+    fi
     if ! _bbr_has_available_cc; then
-        output=$(modprobe tcp_bbr 2>&1) || printf '加载 tcp_bbr 失败: %s\n' "$output" >&2
+        if ! output=$(modprobe tcp_bbr 2>&1); then
+            module_error="加载 tcp_bbr 失败: $output"
+            (( quiet )) || printf '%s\n' "$module_error" >&2
+        fi
         is_bbr_avail_cc=
         if [[ -r $BBR_PROC_ROOT/sys/net/ipv4/tcp_available_congestion_control ]]; then
             read -r is_bbr_avail_cc <"$BBR_PROC_ROOT/sys/net/ipv4/tcp_available_congestion_control"
         fi
         if ! _bbr_has_available_cc; then
+            [[ ! $module_error || $quiet == 0 ]] || printf '%s\n' "$module_error" >&2
             printf '加载后仍未发现 bbr，可用算法: %s\n' "${is_bbr_avail_cc:-不可读}" >&2
             return 2
         fi
@@ -349,11 +369,17 @@ _bbr_enable_and_repair() {
     if output=$(sysctl --system 2>&1); then
         apply_ok=1
     else
-        printf 'sysctl --system 执行失败，尝试单独加载 %s：\n%s\n' "$BBR_SYSCTL_FILE" "$output" >&2
+        system_error=$output
+        (( quiet )) || printf 'sysctl --system 执行失败，尝试单独加载 %s：\n%s\n' "$BBR_SYSCTL_FILE" "$system_error" >&2
         if output=$(sysctl -p "$BBR_SYSCTL_FILE" 2>&1); then
             apply_ok=1
-            printf '其他 sysctl 配置加载报错，%s 已单独加载。\n' "$BBR_SYSCTL_FILE"
+            if (( quiet )); then
+                printf 'sysctl --system 执行失败（已单独加载 %s）：\n%s\n' "$BBR_SYSCTL_FILE" "$system_error" >&2
+            else
+                printf '其他 sysctl 配置加载报错，%s 已单独加载。\n' "$BBR_SYSCTL_FILE"
+            fi
         else
+            (( !quiet )) || printf 'sysctl --system 执行失败：\n%s\n' "$system_error" >&2
             printf '单独加载 BBR 配置失败：\n%s\n' "$output" >&2
         fi
     fi
@@ -375,11 +401,19 @@ _bbr_enable_and_repair() {
 }
 
 _bbr_ensure_on_install() {
+    local bbr_diag=
     _bbr_inspect
+    is_bbr_install_result=0
+    is_bbr_install_diag=
     if [[ $is_bbr_status == ok ]]; then
         printf 'BBR %s。\n' "$is_bbr_summary"
-    elif ! _bbr_enable_and_repair; then
-        warn "BBR 自动开启/修复未成功，将继续安装。"
+    else
+        bbr_diag=$(_bbr_enable_and_repair --quiet 2>&1) || {
+            is_bbr_install_result=$?
+            is_bbr_install_diag=$bbr_diag
+        }
+        _bbr_inspect
+        [[ ! $bbr_diag ]] || printf '%s\n' "$bbr_diag"
     fi
     return 0
 }

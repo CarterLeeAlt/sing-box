@@ -47,14 +47,29 @@ _cleanup_download_dir() {
 }
 
 download() (
-    local latest_ver=$2 tmpdir name tmpfile link staging_parent
+    local latest_ver=$2 tmpdir name tmpfile link staging_parent archive_name download_failed=0
     if [[ ! $latest_ver ]]; then
         get_latest_version "$1" || return 1
     fi
     case $1 in
-    core) staging_parent=${is_core_bin%/*} ;;
-    sh) staging_parent=${is_sh_dir%/*} ;;
-    caddy) staging_parent=${is_caddy_bin%/*} ;;
+    core)
+        staging_parent=${is_core_bin%/*}
+        name=$is_core_name
+        archive_name=$is_core.tar.gz
+        link="https://github.com/${is_core_repo}/releases/download/${latest_ver}/${is_core}-${latest_ver:1}-linux-${is_arch}.tar.gz"
+        ;;
+    sh)
+        staging_parent=${is_sh_dir%/*}
+        name="$is_core_name 脚本"
+        archive_name=sh.tar.gz
+        link="https://github.com/${is_sh_repo}/releases/download/${latest_ver}/code.tar.gz"
+        ;;
+    caddy)
+        staging_parent=${is_caddy_bin%/*}
+        name=Caddy
+        archive_name=caddy.tar.gz
+        link="https://github.com/${is_caddy_repo}/releases/download/${latest_ver}/caddy_${latest_ver:1}_linux_${is_arch}.tar.gz"
+        ;;
     *) return 1 ;;
     esac
     # Stage on the destination filesystem so mv replaces names instead of copying over them.
@@ -67,41 +82,36 @@ download() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    case $1 in
-    core)
-        name=$is_core_name
-        tmpfile=$tmpdir/$is_core.tar.gz
-        link="https://github.com/${is_core_repo}/releases/download/${latest_ver}/${is_core}-${latest_ver:1}-linux-${is_arch}.tar.gz"
-        download_file && mkdir -- "$tmpdir/core" &&
-            tar zxf "$tmpfile" --strip-components 1 -C "$tmpdir/core" &&
-            [[ -f $tmpdir/core/$is_core && -x $tmpdir/core/$is_core && ! -L $tmpdir/core/$is_core ]] &&
-            chmod 0755 -- "$tmpdir/core/$is_core" && mv -fT -- "$tmpdir/core/$is_core" "$is_core_bin"
-        ;;
-    sh)
-        name="$is_core_name 脚本"
-        tmpfile=$tmpdir/sh.tar.gz
-        link="https://github.com/${is_sh_repo}/releases/download/${latest_ver}/code.tar.gz"
-        if download_file && _replace_script_dir; then
-            declare -F _ensure_core_stop_timeout >/dev/null 2>&1 && { _ensure_core_stop_timeout || :; }
-            true
-        else
-            false
-        fi
-        ;;
-    caddy)
-        name="Caddy"
-        tmpfile=$tmpdir/caddy.tar.gz
-        # https://github.com/caddyserver/caddy/releases/download/v2.6.4/caddy_2.6.4_linux_amd64.tar.gz
-        link="https://github.com/${is_caddy_repo}/releases/download/${latest_ver}/caddy_${latest_ver:1}_linux_${is_arch}.tar.gz"
-        download_file && tar zxf "$tmpfile" -C "$tmpdir" &&
-            [[ -f $tmpdir/caddy && ! -L $tmpdir/caddy ]] &&
-            chmod 0755 -- "$tmpdir/caddy" && mv -fT -- "$tmpdir/caddy" "$is_caddy_bin"
-        ;;
-    esac
-    if (( $? != 0 )); then
-        err "下载或安装 ${name} 失败."
-        return 1
+    tmpfile=$tmpdir/$archive_name
+    if ! download_file; then
+        download_failed=1
+    else
+        case $1 in
+        core)
+            mkdir -- "$tmpdir/core" &&
+                tar zxf "$tmpfile" --strip-components 1 -C "$tmpdir/core" &&
+                [[ -f $tmpdir/core/$is_core && -x $tmpdir/core/$is_core && ! -L $tmpdir/core/$is_core ]] &&
+                chmod 0755 -- "$tmpdir/core/$is_core" && mv -fT -- "$tmpdir/core/$is_core" "$is_core_bin"
+            ;;
+        sh)
+            if _replace_script_dir; then
+                declare -F _ensure_core_stop_timeout >/dev/null 2>&1 && { _ensure_core_stop_timeout || :; }
+                true
+            else
+                false
+            fi
+            ;;
+        caddy)
+            tar zxf "$tmpfile" -C "$tmpdir" &&
+                [[ -f $tmpdir/caddy && ! -L $tmpdir/caddy ]] &&
+                chmod 0755 -- "$tmpdir/caddy" && mv -fT -- "$tmpdir/caddy" "$is_caddy_bin"
+            ;;
+        esac && return 0
     fi
+    if (( !download_failed )); then
+        err "下载或安装 ${name} 失败."
+    fi
+    return 1
 )
 
 _replace_script_dir() {
@@ -140,12 +150,54 @@ _replace_script_dir() {
     sh_backup=
 }
 download_file() {
+    local -a progress
+    local status=0 reason tool
     printf '正在下载 %s...\n' "$name"
     if command -v wget >/dev/null 2>&1; then
-        _run_with_timeout 180 wget -t 3 --dns-timeout=10 --connect-timeout=10 --read-timeout=30 -c "$link" -O "$tmpfile" && [[ -s $tmpfile ]]
+        tool=wget
+        progress=(-q)
+        if [[ -t 2 ]] && [[ $(wget --help 2>&1) == *--show-progress* ]]; then
+            progress+=(--show-progress --progress=bar:force:noscroll)
+        fi
+        _run_with_timeout 180 wget "${progress[@]}" -t 3 --dns-timeout=10 --connect-timeout=10 --read-timeout=30 -c "$link" -O "$tmpfile" || status=$?
+        if (( status )); then
+            case $status in
+            3) reason='读写下载文件失败' ;;
+            4) reason='网络连接失败' ;;
+            5) reason='HTTPS 证书校验失败' ;;
+            6) reason='身份验证失败' ;;
+            7) reason='协议错误' ;;
+            8) reason='服务器返回错误' ;;
+            124 | 137) reason='下载超时或被终止' ;;
+            *) reason='下载命令执行失败' ;;
+            esac
+            err "下载 ${name} 失败：${reason}（${tool} 退出码 ${status}）。"
+            return 1
+        fi
     elif command -v curl >/dev/null 2>&1; then
-        _run_with_timeout 180 curl -fSL --connect-timeout 10 --max-time 180 --retry 2 -C - "$link" -o "$tmpfile" && [[ -s $tmpfile ]]
+        tool=curl
+        progress=(-fsL)
+        if [[ -t 2 ]]; then
+            progress=(-fSL -#)
+        fi
+        _run_with_timeout 180 curl "${progress[@]}" --connect-timeout 10 --max-time 180 --retry 2 -C - "$link" -o "$tmpfile" || status=$?
+        if (( status )); then
+            case $status in
+            6 | 7) reason='网络连接或域名解析失败' ;;
+            22) reason='服务器返回 HTTP 错误' ;;
+            28 | 124 | 137) reason='下载超时或被终止' ;;
+            35 | 51 | 58 | 60) reason='HTTPS 证书或 TLS 校验失败' ;;
+            *) reason='下载命令执行失败' ;;
+            esac
+            err "下载 ${name} 失败：${reason}（${tool} 退出码 ${status}）。"
+            return 1
+        fi
     else
+        err '缺少 wget 或 curl，无法下载文件。'
+        return 1
+    fi
+    if [[ ! -s $tmpfile ]]; then
+        err "下载 ${name} 失败：下载文件为空。"
         return 1
     fi
 }
