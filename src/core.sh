@@ -341,16 +341,23 @@ create() {
             err "无法保存配置文件: $is_json_file"
             return 1
         fi
-        [[ $is_config_file && $is_config_file != "$is_config_name" ]] && is_no_del_msg=1 && del $is_config_file
+        local need_caddy_restart=0
+        if [[ $is_config_file && $is_config_file != "$is_config_name" ]]; then
+            _cleanup_replaced_config "$is_config_file" "${old_host-}" "${host-}"
+        fi
         is_config_saved=1
         if [[ $is_new_install ]]; then
             # config.json
             create config.json
         fi
         # caddy auto tls
-        [[ $is_caddy && $host && ! $is_no_auto_tls ]] && {
+        if [[ $is_caddy && $host && ! $is_no_auto_tls ]]; then
             create caddy $net
-        }
+            is_fix_caddy_changed=1
+        elif (( need_caddy_restart )); then
+            is_fix_caddy_changed=1
+            manage restart caddy &
+        fi
         # restart core
         manage restart &
         ;;
@@ -653,39 +660,345 @@ change() {
     esac
 }
 
-# delete config.
+_list_deletable_configs() {
+    is_deletable_configs=()
+    [[ -d $is_conf_dir ]] || return 0
+    local file base
+    while IFS= read -r -d '' file; do
+        base=${file##*/}
+        [[ $base == .tmp.* || $base =~ dynamic-port-.*-link ]] && continue
+        is_deletable_configs+=("$base")
+    done < <(find "$is_conf_dir" -maxdepth 1 -mindepth 1 \( -type f -o -type l \) -name '*.json' -print0 2>/dev/null | LC_ALL=C sort -z)
+}
+
+_get_config_hosts() {
+    local file=$1 raw stripped line
+    local jq_filter='if type != "object" then error("not object") else .inbounds[]?.transport.headers.host? // empty | select(type == "string") | select((explode | all(. > 32 and . != 127)) and (contains("/") | not) and (contains("..") | not)) end'
+    [[ -e $file || -L $file ]] || return 0
+    [[ -f $file && -r $file && -s $file ]] || return 1
+    if ! raw=$(jq -r "$jq_filter" "$file" 2>/dev/null); then
+        stripped=$(sed 's#//.*##' "$file" 2>/dev/null) || return 1
+        [[ $stripped =~ [^[:space:]] ]] || return 1
+        raw=$(jq -r "$jq_filter" <<<"$stripped" 2>/dev/null) || return 1
+    fi
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        if [[ $line ]]; then
+            printf '%s\n' "$line"
+        fi
+    done <<<"$raw"
+    return 0
+}
+
+_collect_remaining_hosts() {
+    local cfg host_out cfg_host
+    is_remaining_hosts_blob=$'\n'
+    is_remaining_parse_failed=()
+    _list_deletable_configs
+    for cfg in "${is_deletable_configs[@]}"; do
+        if ! host_out=$(_get_config_hosts "$is_conf_dir/$cfg"); then
+            is_remaining_parse_failed+=("$cfg")
+            continue
+        fi
+        while IFS= read -r cfg_host; do
+            if [[ $cfg_host ]]; then
+                is_remaining_hosts_blob+="$cfg_host"$'\n'
+            fi
+        done <<<"$host_out"
+    done
+    return 0
+}
+
+_remove_caddy_site_for_host() {
+    local target_host=$1 quiet=${2:-0}
+    local conf_file="$is_caddy_conf/$target_host.conf"
+    local add_file="$is_caddy_conf/$target_host.conf.add"
+    caddy_site_changed=0
+    caddy_site_failed=0
+    [[ $is_caddy && $target_host && $target_host != */* && $target_host != *..* && $target_host != *$'\n'* && $target_host != *$'\r'* ]] || return 0
+    if [[ ${is_remaining_hosts_blob-} == *$'\n'"$target_host"$'\n'* ]]; then
+        (( quiet )) || warn "域名 ($target_host) 仍被其他配置使用，保留 Caddy 站点配置。"
+        return 0
+    fi
+    if [[ -f $conf_file || -L $conf_file ]]; then
+        if rm -f -- "$conf_file" && [[ ! -e $conf_file && ! -L $conf_file ]]; then
+            caddy_site_changed=1
+        else
+            caddy_site_failed=1
+            return 1
+        fi
+    fi
+    if [[ -f $add_file || -L $add_file ]]; then
+        if rm -f -- "$add_file" && [[ ! -e $add_file && ! -L $add_file ]]; then
+            caddy_site_changed=1
+        else
+            caddy_site_failed=1
+            return 1
+        fi
+    fi
+    return 0
+}
+
+_cleanup_replaced_config() {
+    local old_file=$1 prev_host=$2 next_host=$3
+    local caddy_site_changed=0 caddy_site_failed=0
+    local is_remaining_hosts_blob=$'\n'
+    local -a is_remaining_parse_failed=()
+    if [[ -f $is_conf_dir/$old_file || -L $is_conf_dir/$old_file ]]; then
+        rm -f -- "$is_conf_dir/$old_file"
+    fi
+    if [[ $is_caddy && $prev_host && $prev_host != "$next_host" ]]; then
+        _collect_remaining_hosts
+        if (( ${#is_remaining_parse_failed[@]} > 0 )); then
+            warn "存在无法解析的剩余配置 (${is_remaining_parse_failed[*]})，保留旧域名 ($prev_host) 的 Caddy 站点配置。"
+            return 0
+        fi
+        _remove_caddy_site_for_host "$prev_host" 1 || :
+        if (( caddy_site_changed )); then
+            need_caddy_restart=1
+        fi
+    fi
+    return 0
+}
+
+_parse_multi_select() {
+    local raw=$1 max=$2 trimmed lower normalized token start end n
+    local -a tokens=() seen=()
+    is_selected_indices=()
+    trimmed=${raw#"${raw%%[![:space:]]*}"}
+    trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+    lower=${trimmed,,}
+    if [[ -z $lower || $lower == 0 || $lower == q || $lower == quit || $lower == exit ]]; then
+        return 2
+    fi
+    if [[ $lower == all ]]; then
+        for ((n = 1; n <= max; n++)); do
+            is_selected_indices+=("$n")
+        done
+        return 0
+    fi
+    local comma_norm=${trimmed//，/,}
+    if [[ $comma_norm =~ (^,|,$|,[[:space:]]*,) ]]; then
+        return 1
+    fi
+    normalized=${comma_norm//,/ }
+    read -r -a tokens <<<"$normalized"
+    (( ${#tokens[@]} > 0 )) || return 1
+    for token in "${tokens[@]}"; do
+        if [[ $token =~ ^([1-9][0-9]*)$ ]]; then
+            (( ${#token} <= 9 && token >= 1 && token <= max )) || return 1
+            seen[token]=1
+        elif [[ $token =~ ^([1-9][0-9]*)-([1-9][0-9]*)$ ]]; then
+            start=${BASH_REMATCH[1]}
+            end=${BASH_REMATCH[2]}
+            (( ${#start} <= 9 && ${#end} <= 9 && start >= 1 && start <= end && end <= max )) || return 1
+            for ((n = start; n <= end; n++)); do
+                seen[n]=1
+            done
+        else
+            return 1
+        fi
+    done
+    for ((n = 1; n <= max; n++)); do
+        [[ ${seen[n]-} ]] && is_selected_indices+=("$n")
+    done
+    (( ${#is_selected_indices[@]} > 0 ))
+}
+
+_resolve_cli_delete_targets() {
+    is_delete_targets=()
+    _list_deletable_configs
+    if (( ${#is_deletable_configs[@]} == 0 )); then
+        err "当前没有任何可删除的配置文件."
+        return 1
+    fi
+    local arg cfg existing lower_arg had_error=0 show_candidates=0 dup
+    local -a matches=()
+    for arg in "$@"; do
+        if [[ -z $arg ]]; then
+            warn "存在空的删除参数."
+            had_error=1
+            show_candidates=1
+            continue
+        fi
+        matches=()
+        # 1. Exact full filename match
+        for cfg in "${is_deletable_configs[@]}"; do
+            [[ $cfg == "$arg" ]] && matches+=("$cfg")
+        done
+        # 2. Case-insensitive literal substring match if no exact match
+        if (( ${#matches[@]} == 0 )); then
+            lower_arg=${arg,,}
+            for cfg in "${is_deletable_configs[@]}"; do
+                if [[ ${cfg,,} == *"$lower_arg"* ]]; then
+                    matches+=("$cfg")
+                fi
+            done
+        fi
+        if (( ${#matches[@]} == 0 )); then
+            warn "无法找到匹配的配置文件: $arg"
+            had_error=1
+            show_candidates=1
+        elif (( ${#matches[@]} > 1 )); then
+            warn "参数 ($arg) 匹配到多个配置，存在歧义，请指定更精确的名称:"
+            for cfg in "${matches[@]}"; do
+                printf '  - %s\n' "$cfg"
+            done
+            had_error=1
+        else
+            cfg=${matches[0]}
+            dup=0
+            for existing in "${is_delete_targets[@]}"; do
+                if [[ $existing == "$cfg" ]]; then
+                    dup=1
+                    break
+                fi
+            done
+            (( dup )) || is_delete_targets+=("$cfg")
+        fi
+    done
+    if (( had_error )) || (( ${#is_delete_targets[@]} == 0 )); then
+        if (( show_candidates )); then
+            msg "\n当前可用配置:"
+            for cfg in "${is_deletable_configs[@]}"; do
+                printf '  - %s\n' "$cfg"
+            done
+        fi
+        err "批量删除预检未通过，未执行任何删除操作."
+        return 1
+    fi
+    return 0
+}
+
+_delete_config_files() {
+    local cfg cfg_path cfg_host host_out h need_caddy_restart=0 caddy_site_changed=0 caddy_site_failed=0
+    local seen_hosts_blob=$'\n' is_remaining_hosts_blob=$'\n'
+    local -a deleted_files=() failed_files=() candidate_hosts=() file_hosts=() is_remaining_parse_failed=()
+    for cfg in "$@"; do
+        cfg_path=$is_conf_dir/$cfg
+        if [[ ! -f $cfg_path && ! -L $cfg_path ]]; then
+            failed_files+=("$cfg (文件不存在)")
+            continue
+        fi
+        file_hosts=()
+        if host_out=$(_get_config_hosts "$cfg_path"); then
+            while IFS= read -r cfg_host; do
+                [[ $cfg_host ]] && file_hosts+=("$cfg_host")
+            done <<<"$host_out"
+        elif [[ $is_caddy ]]; then
+            warn "配置 ($cfg) 无法解析，跳过自动推断其关联 Caddy 站点。"
+        fi
+        if rm -f -- "$cfg_path" && [[ ! -e $cfg_path && ! -L $cfg_path ]]; then
+            deleted_files+=("$cfg")
+            for cfg_host in "${file_hosts[@]}"; do
+                if [[ $seen_hosts_blob != *$'\n'"$cfg_host"$'\n'* ]]; then
+                    seen_hosts_blob+="$cfg_host"$'\n'
+                    candidate_hosts+=("$cfg_host")
+                fi
+            done
+        else
+            failed_files+=("$cfg (删除失败)")
+        fi
+    done
+    if [[ $is_caddy ]] && (( ${#candidate_hosts[@]} > 0 )); then
+        _collect_remaining_hosts
+        if (( ${#is_remaining_parse_failed[@]} > 0 )); then
+            warn "以下剩余配置无法解析，为避免误删在用站点，保留本次涉及的 Caddy 站点配置:"
+            for cfg in "${is_remaining_parse_failed[@]}"; do
+                printf '  - %s\n' "$cfg"
+            done
+        else
+            for h in "${candidate_hosts[@]}"; do
+                _remove_caddy_site_for_host "$h" 0 || :
+                (( caddy_site_changed )) && need_caddy_restart=1
+                (( caddy_site_failed )) && failed_files+=("Caddy 站点: $h (清理失败)")
+            done
+        fi
+    fi
+    if (( ${#deleted_files[@]} > 0 )); then
+        if (( ${#deleted_files[@]} == 1 )); then
+            printf '\n%b已删除: %s%b\n\n' "$green" "${deleted_files[0]}" "$none"
+        else
+            printf '\n%b已成功删除以下 %d 个配置:%b\n' "$green" "${#deleted_files[@]}" "$none"
+            for cfg in "${deleted_files[@]}"; do
+                printf '  - %s\n' "$cfg"
+            done
+            msg
+        fi
+        manage restart &
+    fi
+    if (( need_caddy_restart )); then
+        manage restart caddy &
+    fi
+    if (( ${#failed_files[@]} > 0 )); then
+        warn "以下 ${#failed_files[@]} 项清理失败:"
+        for cfg in "${failed_files[@]}"; do
+            printf '  - %s\n' "$cfg"
+        done
+    fi
+    if (( ${#deleted_files[@]} > 0 )); then
+        _list_deletable_configs
+        if (( ${#is_deletable_configs[@]} == 0 )); then
+            warn "当前配置目录为空! 因为你刚刚删除了最后一个配置文件."
+        fi
+    fi
+    (( ${#failed_files[@]} == 0 && ${#deleted_files[@]} > 0 ))
+}
+
+# delete config(s).
 del() {
     # dont get ip
     local is_dont_get_ip=1
-    [[ $is_conf_dir_empty ]] && return # not found any json file.
-    # get a config file
-    [[ ! $is_config_file ]] && get info $1
-    if [[ $is_config_file ]]; then
-        if [[ $is_main_start && ! $is_no_del_msg ]]; then
-            msg "\n是否删除配置文件?: $is_config_file"
-            pause
-        fi
-        rm -rf $is_conf_dir/"$is_config_file"
-        [[ ! $is_new_json ]] && manage restart &
-        [[ ! $is_no_del_msg ]] && _green "\n已删除: $is_config_file\n"
-
-        [[ $is_caddy ]] && {
-            is_del_host=$host
-            [[ $is_change ]] && {
-                [[ ! $old_host ]] && return # no host exist or not set new host;
-                is_del_host=$old_host
-            }
-            [[ $is_del_host && $host != $old_host && -f $is_caddy_conf/$is_del_host.conf ]] && {
-                rm -rf $is_caddy_conf/$is_del_host.conf $is_caddy_conf/$is_del_host.conf.add
-                [[ ! $is_new_json ]] && manage restart caddy &
-            }
-        }
+    if (( $# > 0 )); then
+        _resolve_cli_delete_targets "$@" || return 1
+        _delete_config_files "${is_delete_targets[@]}"
+        return $?
     fi
-    if [[ ! $(ls $is_conf_dir | grep .json) && ! $is_change ]]; then
-        warn "当前配置目录为空! 因为你刚刚删除了最后一个配置文件."
-        is_conf_dir_empty=1
+    _list_deletable_configs
+    if (( ${#is_deletable_configs[@]} == 0 )); then
+        err "当前没有任何可删除的配置文件."
+        return 1
     fi
-    [[ $is_dont_auto_exit ]] && unset is_config_file
+    local -a selected_files=()
+    local input parse_rc idx confirm cfg
+    if (( ${#is_deletable_configs[@]} == 1 )); then
+        selected_files=("${is_deletable_configs[0]}")
+    else
+        msg "\n请选择要删除的配置:\n"
+        show_list "${is_deletable_configs[@]}"
+        msg "\n支持单选(2)、多选(1 3 5 / 1,3,5)、区间(1-3)、全选(all)，直接回车或输入 0/q 取消"
+        while :; do
+            echo -ne "请选择 [\e[91m1-${#is_deletable_configs[@]}\e[0m]: "
+            if ! read -r input && [[ -z $input ]]; then
+                msg "\n已取消删除.\n"
+                return 0
+            fi
+            parse_rc=0
+            _parse_multi_select "$input" "${#is_deletable_configs[@]}" || parse_rc=$?
+            if (( parse_rc == 2 )); then
+                msg "\n已取消删除.\n"
+                return 0
+            elif (( parse_rc == 0 )); then
+                selected_files=()
+                for idx in "${is_selected_indices[@]}"; do
+                    selected_files+=("${is_deletable_configs[idx - 1]}")
+                done
+                break
+            fi
+            msg "输入${is_err}，请输入有效编号(1-${#is_deletable_configs[@]})、多选(如 1 3 5 或 1,3-5)或 all"
+        done
+    fi
+    msg "\n即将删除以下 ${#selected_files[@]} 个配置:"
+    for cfg in "${selected_files[@]}"; do
+        printf '  - %b%s%b\n' "$yellow" "$cfg" "$none"
+    done
+    echo -ne "\n确认删除以上 ${#selected_files[@]} 个配置? [y/N]: "
+    confirm=
+    if ! IFS= read -r confirm || [[ ! $confirm =~ ^[yY]$ ]]; then
+        msg "\n已取消删除.\n"
+        return 0
+    fi
+    _delete_config_files "${selected_files[@]}"
 }
 
 # uninstall
@@ -1764,10 +2077,10 @@ main() {
     # client | genc)
     #     create client $2
     #     ;;
-    d | del | rm)
-        del $2
+    d | del | rm | dd | ddel)
+        del "${@:2}"
         ;;
-    dd | ddel | fix | fix-all)
+    fix | fix-all)
         case $1 in
         fix)
             [[ $2 ]] && {
@@ -1779,6 +2092,7 @@ main() {
             ;;
         fix-all)
             is_dont_auto_exit=1
+            is_fix_caddy_changed=0
             msg
             for v in $(ls $is_conf_dir | grep .json$ | sed '/dynamic-port-.*-link/d'); do
                 msg "fix: $v"
@@ -1786,20 +2100,10 @@ main() {
             done
             _green "\nfix 完成.\n"
             ;;
-        *)
-            is_dont_auto_exit=1
-            [[ ! $2 ]] && {
-                err "无法找到需要删除的参数"
-            } || {
-                for v in ${@:2}; do
-                    del $v
-                done
-            }
-            ;;
         esac
         is_dont_auto_exit=
         manage restart &
-        [[ $is_del_host ]] && manage restart caddy &
+        (( is_fix_caddy_changed )) && manage restart caddy &
         ;;
     dns)
         load dns.sh

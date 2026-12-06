@@ -18,7 +18,7 @@ show_help() {
             "一般:"
             "   a, add [protocol] [args... | auto]              添加配置"
             "   c, change [name] [option] [args... | auto]      更改配置"
-            "   d, del [name]                                   删除配置**"
+            "   d, del, rm [name...]                            删除一个或多个配置**"
             "   i, info [name]                                  查看配置"
             "   qr [name]                                       二维码信息"
             "   url [name]                                      URL 信息"
@@ -41,7 +41,7 @@ show_help() {
             "   web [name] [domain]                             更改伪装网站\n"
             "进阶:"
             "   dns [...]                                       设置 DNS"
-            "   dd, ddel [name...]                              删除多个配置**"
+            "   dd, ddel [name...]                              删除一个或多个配置** (同 del)"
             "   fix [name]                                      修复一个配置"
             "   fix-all                                         修复全部配置"
             "   fix-caddyfile                                   修复 Caddyfile"
@@ -70,7 +70,7 @@ show_help() {
         for v in "${help_info[@]}"; do
             msg "$v"
         done
-        msg "谨慎使用 del, ddel, 此选项会直接删除配置; 无需确认"
+        msg "谨慎使用 del, ddel: 带参数会直接删除匹配配置无需确认; 不带参数进入交互多选确认"
         msg "反馈问题) $(msg_ul https://github.com/${is_sh_repo}/issues) "
         msg "文档(doc) $(msg_ul https://233boy.com/$is_core/$is_core-script/)"
         ;;

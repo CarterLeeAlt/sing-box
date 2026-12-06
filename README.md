@@ -53,7 +53,7 @@ Usage: sing-box [options]... [args]...
 一般:
    a, add [protocol] [args... | auto]              添加配置
    c, change [name] [option] [args... | auto]      更改配置
-   d, del [name]                                   删除配置**
+   d, del, rm [name...]                            删除一个或多个配置**
    i, info [name]                                  查看配置
    qr [name]                                       二维码信息
    url [name]                                      URL 信息
@@ -73,7 +73,7 @@ Usage: sing-box [options]... [args]...
 
 进阶:
    dns [...]                                       设置 DNS
-   dd, ddel [name...]                              删除多个配置**
+   dd, ddel [name...]                              删除一个或多个配置** (同 del)
    fix [name]                                      修复一个配置
    fix-all                                         修复全部配置
    fix-caddyfile                                   修复 Caddyfile
@@ -99,7 +99,7 @@ Usage: sing-box [options]... [args]...
    [...] [...]                                     兼容绝大多数的 sing-box 命令, 例如: sing-box generate uuid
    h, help                                         显示此帮助界面
 
-谨慎使用 del, ddel, 此选项会直接删除配置; 无需确认
+谨慎使用 del, ddel: 带参数会直接删除匹配配置无需确认; 不带参数进入交互多选确认
 反馈问题) https://github.com/233boy/sing-box/issues
 文档(doc) https://233boy.com/sing-box/sing-box-script/
 ```

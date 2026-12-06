@@ -171,5 +171,7 @@ _ensure_core_stop_timeout() {
 _ensure_core_stop_timeout || :
 load public-ip.sh
 load core.sh
-[[ ! $args ]] && args=main
-main $args
+if (( ${#args[@]} == 0 )); then
+    args=(main)
+fi
+main "${args[@]}"
