@@ -14,10 +14,7 @@ caddy_config() {
     new)
         mkdir -p "$is_caddy_dir/sites" "$is_caddy_conf" || return 1
         _write_caddy_config "$is_caddyfile" <<-EOF
-# don't edit this file #
-# for more info, see https://233boy.com/$is_core/caddy-auto-tls/
-# 不要编辑这个文件 #
-# 更多相关请阅读此文章: https://233boy.com/$is_core/caddy-auto-tls/
+# Managed by sing-box script
 # https://caddyserver.com/docs/caddyfile/options
 {
   admin off
@@ -41,7 +38,7 @@ reverse_proxy https://$proxy_site {
     *) return 1 ;;
     esac
     if [[ ! -f ${is_caddy_site_file}.add ]]; then
-        _write_caddy_config "${is_caddy_site_file}.add" <<<"# see https://233boy.com/$is_core/caddy-auto-tls/" || return 1
+        _write_caddy_config "${is_caddy_site_file}.add" <<<'# Managed by sing-box script' || return 1
     fi
     _write_caddy_config "$is_caddy_site_file" <<<"
 ${host}:${is_https_port} {

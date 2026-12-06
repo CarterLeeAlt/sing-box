@@ -10,22 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: checkout
-        uses: actions/checkout@v3
-        with:
-          fetch-depth: 0
+        uses: actions/checkout@v4
       - name: get ver
         run: |
-          echo "$(cat *.sh | grep is_sh_ver=)" >> $GITHUB_ENV
-          echo "old=$(git tag | tail -n1)" >> $GITHUB_ENV
-      # - name: test
-      #   if: env.is_sh_ver == env.old 
-      #   run: |
-      #     echo not found new version.
-      #     exit 1
+          is_sh_ver=$(sed -n 's/^is_sh_ver=//p' sing-box.sh)
+          if [[ ! $is_sh_ver =~ ^v[0-9]+(\.[0-9]+)+$ ]]; then
+            printf 'Invalid is_sh_ver in sing-box.sh: %s\n' "$is_sh_ver" >&2
+            exit 1
+          fi
+          printf 'is_sh_ver=%s\n' "$is_sh_ver" >> "$GITHUB_ENV"
       - name: tar
-        run: tar zcvf code.tar.gz ./*
+        run: tar zcvf code.tar.gz install.sh sing-box.sh LICENSE README.md src
       - name: release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: code.tar.gz
           tag_name: ${{ env.is_sh_ver }}

@@ -5,8 +5,12 @@ if (( ${#args[@]} > 0 )); then
     exit 1
 fi
 
-author=233boy
-# github=https://github.com/233boy/sing-box
+if [[ $EUID != 0 ]]; then
+    printf '%s\n' '请以 root 身份运行（例如：sudo sb）。' >&2
+    exit 1
+fi
+
+author=CarterLeeAlt
 
 # bash fonts colors
 red='\e[31m'
@@ -25,19 +29,6 @@ _green() { echo -e ${green}$@${none}; }
 _yellow() { echo -e ${yellow}$@${none}; }
 _magenta() { echo -e ${magenta}$@${none}; }
 _red_bg() { echo -e "\e[41m$@${none}"; }
-
-_rm() {
-    rm -rf "$@"
-}
-_cp() {
-    cp -rf "$@"
-}
-_sed() {
-    sed -i "$@"
-}
-_mkdir() {
-    mkdir -p "$@"
-}
 
 is_err=$(_red_bg 错误!)
 is_warn=$(_red_bg 警告!)
@@ -81,26 +72,18 @@ is_conf_dir=$is_core_dir/conf
 is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
-is_sh_repo=CarterLeeAlt/$is_core
+is_sh_repo=$author/$is_core
 is_config_json=$is_core_dir/config.json
 is_caddy_bin=/usr/local/bin/caddy
 is_caddy_dir=/etc/caddy
 is_caddy_repo=caddyserver/caddy
 is_caddyfile=$is_caddy_dir/Caddyfile
-is_caddy_conf=$is_caddy_dir/$author
+is_caddy_conf=$is_caddy_dir/$is_core
 is_http_port=80
 is_https_port=443
 
-# tmp tls key
 is_tls_cer=$is_core_dir/bin/tls.cer
 is_tls_key=$is_core_dir/bin/tls.key
-[[ ! -f $is_tls_cer || ! -f $is_tls_key ]] && {
-    is_tls_tmp=${is_tls_key/key/tmp}
-    $is_core_bin generate tls-keypair tls -m 456 >$is_tls_tmp
-    awk '/BEGIN PRIVATE KEY/,/END PRIVATE KEY/' $is_tls_tmp >$is_tls_key
-    awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' $is_tls_tmp >$is_tls_cer
-    rm $is_tls_tmp
-}
 
 if [[ -f $is_caddy_bin && -d $is_caddy_dir ]] && systemctl cat caddy.service &>/dev/null; then
     # fix caddy run; ver >= 2.8.2
@@ -152,4 +135,8 @@ _ensure_core_stop_timeout() {
 
 _ensure_core_stop_timeout || :
 load bbr.sh && load public-ip.sh && load core.sh || exit 1
+_ensure_shared_tls || {
+    err '无法准备共享 TLS 证书和私钥。'
+    exit 1
+}
 is_main_menu

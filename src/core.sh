@@ -99,10 +99,6 @@ msg() {
     echo -e "$@"
 }
 
-msg_ul() {
-    echo -e "\e[4m$@\e[0m"
-}
-
 get_uuid() {
     tmp_uuid=$("$is_core_bin" generate uuid)
 }
@@ -284,7 +280,11 @@ ask() {
     [[ ! $opt_msg ]] || msg "$opt_msg"
     if (( ${#options[@]} )); then
         show_list "${options[@]}"
-        opt_prompt="请选择 [\e[91m1-${#options[@]}\e[0m]（回车返回）："
+        if [[ $1 == mainmenu ]]; then
+            opt_prompt="请选择 [\e[91m1-${#options[@]}\e[0m]（回车、0 或 q 退出）："
+        else
+            opt_prompt="请选择 [\e[91m1-${#options[@]}\e[0m]（回车、0 或 q 返回）："
+        fi
     fi
     while :; do
         printf '%b' "$opt_prompt"
@@ -379,9 +379,18 @@ create() {
             err "无法保存配置文件: $is_json_file"
             return 1
         fi
-        if [[ $is_new_install ]] && ! create config.json; then
-            err "节点已写入，但无法创建主配置 $is_config_json。"
-            return 1
+        if [[ $is_new_install ]]; then
+            if ! create config.json; then
+                rm -f -- "$is_json_file" || warn "无法清理未完成的节点 $is_json_file。"
+                err "无法创建主配置 $is_config_json。"
+                return 1
+            fi
+            if ! manage restart; then
+                systemctl stop "$is_core" || warn "无法停止启动失败的 $is_core 服务。"
+                rm -f -- "$is_json_file" || warn "无法清理未完成的节点 $is_json_file。"
+                err "$is_core 首次启动未通过检查。"
+                return 1
+            fi
         fi
         local need_caddy_restart=0
         if [[ $is_caddy && $host ]]; then
@@ -405,7 +414,9 @@ create() {
             _manage_bg restart caddy
         fi
         # restart core
-        _manage_bg restart
+        if [[ ! $is_new_install ]]; then
+            _manage_bg restart
+        fi
         ;;
     caddy)
         load caddy.sh || return 1
@@ -459,6 +470,8 @@ change() {
     1)
         ask string is_new_port "请输入新端口：" || return 0
         if [[ $is_caddy && $host ]]; then
+            _set_config_name
+            _check_config_destination || return 1
             is_https_port=$is_new_port
             load caddy.sh && caddy_config "$net" || return 1
             _manage_bg restart caddy
@@ -498,16 +511,23 @@ change() {
         ask string door_port "请输入新目标端口：" || return 0
         ;;
     9)
-        ask string is_private_key "请输入新 Private key：" || return 0
-        ask string is_public_key "请输入新 Public key：" || return 0
-        if ! _validate_reality_keypair "$is_private_key" "$is_public_key"; then
-            err '请提供两个不同的有效 REALITY 密钥。'
-            return 1
-        fi
+        is_tmp_list=("自动生成新密钥对" "手动输入密钥对")
+        ask list is_key_action || return 0
+        case $REPLY in
+        1) get_pbk || return 1 ;;
+        2)
+            ask string is_private_key "请输入新 Private key：" || return 0
+            ask string is_public_key "请输入新 Public key：" || return 0
+            if ! _validate_reality_keypair "$is_private_key" "$is_public_key"; then
+                err '请提供两个不同的有效 REALITY 密钥。'
+                return 1
+            fi
+            ;;
+        esac
         ;;
     10)
         ask string is_servername "请输入新 SNI：" || return 0
-        if ! is_test domain "$is_servername" || [[ ${is_servername,,} == 233boy.com ]]; then
+        if ! is_test domain "$is_servername"; then
             err '请输入可用的 SNI 域名。'
             return 1
         fi
@@ -516,10 +536,12 @@ change() {
         ask string proxy_site "请输入新的伪装网站（例如 example.com）：" || return 0
         proxy_site=${proxy_site#*://}
         proxy_site=${proxy_site%/}
-        if ! is_test domain "$proxy_site" || [[ ${proxy_site,,} == 233boy.com ]]; then
+        if ! is_test domain "$proxy_site"; then
             err '请输入可用的伪装网站域名。'
             return 1
         fi
+        _set_config_name
+        _check_config_destination || return 1
         load caddy.sh && caddy_config proxy || return 1
         _manage_bg restart caddy
         msg "已更新伪装网站为 $proxy_site。"
@@ -798,38 +820,122 @@ del() {
     _delete_config_files "${selected_files[@]}"
 }
 
-# uninstall
-uninstall() {
-    if [[ $is_caddy ]]; then
-        is_tmp_list=("卸载 $is_core_name" "卸载 ${is_core_name} & Caddy")
-        ask list is_do_uninstall || return 1
+_remove_legacy_aliases() {
+    if [[ -f /root/.bashrc ]]; then
+        sed -i -E "\#^alias (sb|sing-box)=['\"]?${is_sh_bin}['\"]?\$#d" /root/.bashrc || {
+            err '无法清理 /root/.bashrc 中旧版添加的 alias。'
+            return 1
+        }
+    fi
+}
+
+_link_script_commands() {
+    local target=$is_sh_dir/$is_core.sh sb_bin=${is_sh_bin%/*}/sb sb_created=
+    if [[ (-d $sb_bin && ! -L $sb_bin) || (-d $is_sh_bin && ! -L $is_sh_bin) ]]; then
+        err "无法发布命令入口：目标路径是目录。"
+        return 1
+    fi
+    if [[ ! -L $sb_bin || $(readlink -- "$sb_bin") != "$target" ]]; then
+        [[ -e $sb_bin || -L $sb_bin ]] || sb_created=1
+        ln -sfT -- "$target" "$sb_bin" || return 1
+    fi
+    if [[ ! -L $is_sh_bin || $(readlink -- "$is_sh_bin") != "$target" ]]; then
+        if ! ln -sfT -- "$target" "$is_sh_bin"; then
+            [[ ! $sb_created ]] || rm -f -- "$sb_bin"
+            return 1
+        fi
+    fi
+}
+
+_ensure_shared_tls() (
+    local tls_tmp_dir lock_fd
+    { exec {lock_fd}<"${is_tls_key%/*}"; } && flock "$lock_fd" || return 1
+    if [[ ! -s $is_tls_cer || ! -s $is_tls_key ]]; then
+        tls_tmp_dir=$(mktemp -d "${is_tls_key%/*}/.tls.XXXXXX") || return 1
+        trap 'rm -rf -- "$tls_tmp_dir"' EXIT
+        "$is_core_bin" generate tls-keypair tls -m 456 >"$tls_tmp_dir/pair" &&
+            awk '/^-----BEGIN PRIVATE KEY-----$/,/^-----END PRIVATE KEY-----$/' "$tls_tmp_dir/pair" >"$tls_tmp_dir/key" &&
+            awk '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/' "$tls_tmp_dir/pair" >"$tls_tmp_dir/cer" &&
+            grep -qx -- '-----BEGIN PRIVATE KEY-----' "$tls_tmp_dir/key" &&
+            grep -qx -- '-----END PRIVATE KEY-----' "$tls_tmp_dir/key" &&
+            grep -qx -- '-----BEGIN CERTIFICATE-----' "$tls_tmp_dir/cer" &&
+            grep -qx -- '-----END CERTIFICATE-----' "$tls_tmp_dir/cer" &&
+            chmod 0600 -- "$tls_tmp_dir/key" && chmod 0644 -- "$tls_tmp_dir/cer" || return 1
+        # Publish the missing file last so an interrupted update can be retried.
+        if [[ -s $is_tls_cer ]]; then
+            mv -fT -- "$tls_tmp_dir/cer" "$is_tls_cer" && mv -fT -- "$tls_tmp_dir/key" "$is_tls_key"
+        else
+            mv -fT -- "$tls_tmp_dir/key" "$is_tls_key" && mv -fT -- "$tls_tmp_dir/cer" "$is_tls_cer"
+        fi
     else
-        ask string y "是否卸载 ${is_core_name}? [y/N]: " || return 1
+        chmod 0600 -- "$is_tls_key"
     fi
-    msg "正在停止服务..."
-    manage stop &>/dev/null
-    manage disable &>/dev/null
-    rm -rf "$is_core_dir" "$is_log_dir" "$is_sh_bin" "${is_sh_bin%/*}/sb" "/lib/systemd/system/$is_core.service"
-    sed -i "/alias $is_core=/d" /root/.bashrc
-    # uninstall caddy; 2 is ask result
-    if [[ $REPLY == '2' ]]; then
-        manage stop caddy &>/dev/null
-        manage disable caddy &>/dev/null
-        rm -rf $is_caddy_dir $is_caddy_bin /lib/systemd/system/caddy.service
+)
+
+_with_optional_conf_lock() {
+    if [[ -d $is_conf_dir ]]; then
+        with_conf_lock "$@"
+    else
+        "$@"
     fi
-    [[ $is_install_sh ]] && return 0
-    _green "\n卸载完成!"
-    
-    sed -i '/sing-box/d' /root/.bashrc
-    hash -r
-    echo -e "\n${green}清理完成！${none}"
-    echo -e "${yellow}注意：${none}如果输入'sb'仍报错，请手动执行命令: ${cyan}reboot${none}"
-    echo
+}
+
+_uninstall_files() {
+    local remove_caddy=$1 service unit reload_caddy= failed=0
+    local -a services=("$is_core") paths=("$is_core_dir" "$is_log_dir" "$is_sh_bin" "${is_sh_bin%/*}/sb")
+    if [[ $remove_caddy ]]; then
+        services+=(caddy)
+        paths+=("$is_caddy_dir" "$is_caddy_bin")
+    elif [[ $is_caddy && -d $is_caddy_conf ]]; then
+        paths+=("$is_caddy_conf")
+        reload_caddy=1
+    fi
+    msg '正在停止服务并清理文件...'
+    for service in "${services[@]}"; do
+        unit=/lib/systemd/system/$service.service
+        if [[ -f $unit ]] || systemctl cat "$service.service" &>/dev/null; then
+            if ! systemctl stop "$service" || ! systemctl disable "$service"; then
+                err "无法停止或禁用 $service 服务。"
+                return 1
+            fi
+        fi
+        paths+=("$unit")
+    done
+    if ! rm -rf -- "${paths[@]}"; then
+        warn '部分安装文件未能删除。'
+        failed=1
+    fi
+    if ! systemctl daemon-reload; then
+        warn 'systemd 未能重新加载服务单元。'
+        failed=1
+    fi
+    if [[ $reload_caddy ]] && ! systemctl try-restart caddy; then
+        warn 'Caddy 未能重启以移除已清理的站点。'
+        failed=1
+    fi
+    _remove_legacy_aliases || failed=1
+    return "$failed"
+}
+
+uninstall() {
+    local remove_caddy=
+    if [[ $is_caddy ]]; then
+        is_tmp_list=("卸载 $is_core_name（保留 Caddy 服务）" "卸载 $is_core_name 和 Caddy")
+        ask list is_do_uninstall || return 0
+        [[ $REPLY != 2 ]] || remove_caddy=1
+    else
+        ask string y "是否卸载 ${is_core_name}? [y/N]: " || return 0
+    fi
+    _with_optional_conf_lock _uninstall_files "$remove_caddy" || {
+        err '卸载未完成，请检查以上错误。'
+        return 1
+    }
+    _green '\n卸载完成！'
+    return 10
 }
 
 # manage run status
 manage() {
-    is_run_fail=
     local is_do is_do_msg is_do_name is_do_name_msg is_test_run attempt
     case $1 in
     1 | start)
@@ -862,7 +968,7 @@ manage() {
         ;;
     esac
     if systemctl "$is_do" "$is_do_name"; then
-        [[ $is_test_run && ! $is_new_install ]] || return 0
+        [[ $is_test_run ]] || return 0
         local line pid1 pid2 restarts1 restarts2 has_restarts1 has_restarts2
         for ((attempt = 0; attempt <= 10; attempt++)); do
             if systemctl is-active --quiet "$is_do_name"; then
@@ -896,7 +1002,6 @@ manage() {
             (( attempt == 10 )) || sleep 0.2
         done
     fi
-    is_run_fail=$is_do_name
     if [[ ! $is_no_manage_msg ]]; then
         warn "($is_do_msg) $is_do_name_msg 失败"
         [[ ! $is_test_run ]] || show_service_failure "$is_do_name"
@@ -920,7 +1025,8 @@ update_config_json() {
     if temporary=$(mktemp "${target}.XXXXXX"); then
         if cp -p -- "$target" "$temporary" &&
             jq "$@" "$target" >"$temporary" && [[ -s $temporary ]] &&
-            mv -f -- "$temporary" "$target"; then
+            "$is_core_bin" check -c "$temporary" -C "$is_conf_dir" &&
+            mv -fT -- "$temporary" "$target"; then
             return 0
         fi
         rm -f -- "$temporary"
@@ -1048,6 +1154,23 @@ _set_config_name() {
 }
 
 _check_config_destination() {
+    if [[ $host ]]; then
+        local config config_hosts config_host
+        _list_deletable_configs
+        for config in "${is_deletable_configs[@]}"; do
+            [[ ! $is_change || $config != "$is_config_file" ]] || continue
+            if ! config_hosts=$(_get_config_hosts "$is_conf_dir/$config"); then
+                err "无法检查 $config 中的域名，请修复或删除该配置后重试。"
+                return 1
+            fi
+            while IFS= read -r config_host; do
+                if [[ ${config_host,,} == "${host,,}" ]]; then
+                    err "域名 $host 已由配置 $config 使用。每个域名只能对应一个 TLS 节点。"
+                    return 1
+                fi
+            done <<<"$config_hosts"
+        done
+    fi
     if [[ -e $is_json_file || -L $is_json_file ]]; then
         if [[ ! $is_change || $is_config_name != "$is_config_file" ]]; then
             err "配置 $is_config_name 已存在，请通过「更改配置」菜单操作。"
@@ -1153,14 +1276,11 @@ _read_node() {
 get() {
     case $1 in
     host-test)
-        if ! get_ip || [[ ! $ip ]]; then
-            err "获取服务器公网 IP 失败, 请检查网络连接." >&2
-            return 1
-        fi
         local dns_status=0
         get ping || dns_status=$?
         if (( dns_status == 1 )); then
-            msg "\n请将 ($(_red_bg $host)) 解析到 ($(_red_bg $ip))"
+            printf '\n域名 %s 尚未解析到本机公网地址。请设置匹配的 A 或 AAAA 记录。\n' "$host"
+            printf '服务器 IPv4：%s\n服务器 IPv6：%s\n' "${is_ipv4:-无}" "${is_ipv6:-无}"
             msg "\n如果使用 Cloudflare, 在 DNS 那; 关闭 (Proxy status / 代理状态), 即是 (DNS only / 仅限 DNS)"
             ask string y "解析完成后重试？ [y/N]: " || return 1
             dns_status=0
@@ -1168,11 +1288,9 @@ get() {
         fi
         case $dns_status in
         0) return 0 ;;
-        1)
-            _cyan "\n测试结果: $is_host_dns"
-            err "域名 ($host) 没有解析到 ($ip)"
-            ;;
-        *) err "域名 ($host) 的 DNS 网络查询失败，请检查网络连接及返回结果." >&2 ;;
+        1) err "域名 ($host) 仍未解析到本机公网地址。" ;;
+        2) err "域名 ($host) 的 DNS 网络查询失败，请检查网络连接及返回结果。" ;;
+        3) err '未获取到服务器公网 IPv4 或 IPv6，请检查网络连接。' ;;
         esac
         return 1
         ;;
@@ -1188,79 +1306,20 @@ get() {
         printf '%s\n' "$key"
         ;;
     ping)
+        get_ip_dual || return 3
         msg "正在校验域名解析..."
-        local dns_type=A record_type=1 dns_url expected_ip ans_data norm_ans
-        if is_valid_public_ipv6 "$ip"; then
-            dns_type=AAAA
-            record_type=28
-            expected_ip=$(normalize_ipv6 "$ip") || return 2
-        elif is_valid_public_ipv4 "$ip"; then
-            expected_ip=$ip
-        else
-            return 2
+        local dns_status=1 family_status
+        if [[ $is_ipv4 ]]; then
+            _host_dns_matches A 1 "$is_ipv4" && return 0
+            family_status=$?
+            (( family_status == 1 )) || dns_status=2
         fi
-        [[ $host =~ ^[[:alnum:]_.-]+$ ]] || return 2
-        dns_url="https://one.one.one.one/dns-query?name=$host&type=$dns_type"
-        local doh_file parsed_doh first_line
-        doh_file=$(mktemp) || return 2
-        if command -v curl >/dev/null 2>&1; then
-            if ! _run_with_timeout 9 curl -fsSL --connect-timeout 2 --max-time 4 --retry 1 -H 'accept: application/dns-json' -o "$doh_file" "$dns_url"; then
-                rm -f -- "$doh_file"
-                return 2
-            fi
-        else
-            if ! _run_with_timeout 9 wget -q --dns-timeout=3 --connect-timeout=3 --read-timeout=3 --tries=2 --header='accept: application/dns-json' -O "$doh_file" "$dns_url"; then
-                rm -f -- "$doh_file"
-                return 2
-            fi
+        if [[ $is_ipv6 ]]; then
+            _host_dns_matches AAAA 28 "$is_ipv6" && return 0
+            family_status=$?
+            (( family_status == 1 )) || dns_status=2
         fi
-        if [[ ! -s $doh_file ]] || [[ $(tr -dc '\0' <"$doh_file" | wc -c) -gt 0 ]]; then
-            rm -f -- "$doh_file"
-            return 2
-        fi
-        is_host_dns=$(<"$doh_file")
-        parsed_doh=$(jq -ser --argjson type "$record_type" '
-            select(length == 1) | .[0]
-            | select(type == "object" and (.Status | type) == "number")
-            | if .Status == 0 then
-                  if (has("Answer") | not) or (.Answer == null) then
-                      "OK"
-                  elif (.Answer | type) == "array" then
-                      "OK",
-                      (.Answer[]
-                       | select(type == "object" and (.type | type) == "number" and .type == $type)
-                       | select((.data | type) == "string" and (.data | explode | all(. >= 32 and . != 127)))
-                       | "ANS:" + .data)
-                  else
-                      error("invalid Answer type")
-                  end
-              elif .Status == 3 then
-                  "NXDOMAIN"
-              else
-                  error("resolver error")
-              end
-        ' "$doh_file" 2>/dev/null)
-        local jq_rc=$?
-        rm -f -- "$doh_file"
-        (( jq_rc == 0 )) || return 2
-        local doh_ok=0
-        while IFS= read -r first_line; do
-            first_line=$(_trim_ip_response "$first_line")
-            if [[ $first_line == OK ]]; then
-                doh_ok=1
-            elif [[ $first_line == NXDOMAIN ]]; then
-                return 1
-            elif (( doh_ok )) && [[ $first_line == ANS:* ]]; then
-                ans_data=${first_line#ANS:}
-                if [[ $dns_type == AAAA ]]; then
-                    norm_ans=$(normalize_ipv6 "$ans_data" 2>/dev/null) || continue
-                    [[ $norm_ans == "$expected_ip" ]] && return 0
-                else
-                    [[ $ans_data == "$expected_ip" ]] && return 0
-                fi
-            fi
-        done <<<"$parsed_doh"
-        return 1
+        return "$dns_status"
         ;;
     install-caddy)
         _green "\n安装 Caddy 实现自动配置 TLS.\n"
@@ -1275,14 +1334,34 @@ get() {
         _green "安装 Caddy 成功.\n"
         ;;
     reinstall)
-        local is_install_sh
-        is_install_sh=$(cat "$is_sh_dir/install.sh") || return 1
-        uninstall || return 1
-        bash <<<"$is_install_sh" || err '重装失败，请检查安装器输出。'
-        return 10
+        ask string y '重装将彻底清理当前 sing-box 的配置、节点、核心、脚本、日志、服务单元与旧命令别名（保留系统 BBR），并重新全新安装。是否继续？ [y/N]: ' || return 0
+        local tmp_install remove_caddy= install_status=0
+        if [[ $is_caddy ]] && ask string y '是否同时卸载 Caddy？（选 N 保留 Caddy 服务，但仍会删除 sing-box 管理的站点） [y/N]: '; then
+            remove_caddy=1
+        fi
+        if ! tmp_install=$(mktemp); then
+            err '无法创建重装所需的临时文件。'
+            return 1
+        fi
+        if ! cp -- "$is_sh_dir/install.sh" "$tmp_install" || [[ ! -s $tmp_install ]]; then
+            rm -f -- "$tmp_install"
+            err '无法读取已安装的安装器，未执行清理。'
+            return 1
+        fi
+        if _with_optional_conf_lock _uninstall_files "$remove_caddy"; then
+            bash "$tmp_install" || install_status=$?
+        else
+            install_status=1
+        fi
+        rm -f -- "$tmp_install" || warn "无法清理重装临时文件 $tmp_install。"
+        if (( install_status == 0 )); then
+            return 10
+        fi
+        err "重装失败（退出码 $install_status），请检查以上输出。若清理已完成，可手动重试："
+        printf 'curl -fL https://github.com/%s/raw/main/install.sh | bash\n' "$is_sh_repo" >&2
+        return 1
         ;;
     test-run)
-        is_run_fail=
         if ! systemctl show -p LoadState "$is_core" &>/dev/null; then
             _yellow "\n无法执行测试, 请检查 systemctl 状态.\n"
             return 1
@@ -1310,13 +1389,50 @@ get() {
     esac
 }
 
+_host_dns_matches() (
+    local dns_type=$1 record_type=$2 expected_ip=$3 doh_file answers answer
+    is_test domain "$host" || return 2
+    local dns_url="https://one.one.one.one/dns-query?name=$host&type=$dns_type"
+    if [[ $dns_type == AAAA ]]; then
+        expected_ip=$(normalize_ipv6 "$expected_ip") || return 2
+    fi
+    doh_file=$(mktemp) || return 2
+    trap 'rm -f -- "$doh_file"' EXIT
+    if command -v curl >/dev/null 2>&1; then
+        _run_with_timeout 9 curl -fsSL --connect-timeout 2 --max-time 4 --retry 1 \
+            -H 'accept: application/dns-json' -o "$doh_file" "$dns_url" || return 2
+    else
+        _run_with_timeout 9 wget -q --dns-timeout=3 --connect-timeout=3 --read-timeout=3 --tries=2 \
+            --header='accept: application/dns-json' -O "$doh_file" "$dns_url" || return 2
+    fi
+    [[ -s $doh_file && $(tr -dc '\0' <"$doh_file" | wc -c) -eq 0 ]] || return 2
+    answers=$(jq -rs --argjson type "$record_type" '
+        if length != 1 then error("invalid DNS response") else .[0] end
+        | if .Status == 0 then
+              (if .Answer == null then [] else .Answer end)
+              | if type != "array" then error("invalid Answer type") else .[] end
+              | select(type == "object" and .type == $type)
+              | .data | select(type == "string" and (explode | all(. >= 32 and . != 127)))
+          elif .Status == 3 then empty
+          else error("resolver error") end
+    ' "$doh_file" 2>/dev/null) || return 2
+    while IFS= read -r answer; do
+        if [[ $dns_type == AAAA ]]; then
+            answer=$(normalize_ipv6 "$answer") || continue
+        fi
+        [[ $answer != "$expected_ip" ]] || return 0
+    done <<<"$answers"
+    return 1
+)
+
 # show info
 info() {
     if [[ ! $is_protocol ]]; then
         _read_node || return 1
     fi
     local is_addr=$host is_url= is_color=44 is_insecure is_type is_flow is_net_type is_vmess_url
-    local i label spacing user_id url_password
+    local i label spacing user_id url_password share_name="sing-box-${net}-${port}"
+    [[ ! $host ]] || share_name="sing-box-${net}-tls-${host}"
     local -a is_info_show is_info_str
     if [[ ! $is_dont_show_info && ! $host ]]; then
         if get_ip && [[ $ip ]]; then
@@ -1334,7 +1450,7 @@ info() {
             is_info_show=(0 1 2 3 4 6 7 8)
             user_id=$uuid
             if [[ $is_protocol == vmess ]]; then
-                is_vmess_url=$(jq -cn --arg name "233boy-$net-$host" --arg host "$host" --arg port "$is_https_port" \
+                is_vmess_url=$(jq -cn --arg name "$share_name" --arg host "$host" --arg port "$is_https_port" \
                     --arg id "$uuid" --arg net "$net" --arg path "$path" \
                     '{v:2,ps:$name,add:$host,port:$port,id:$id,aid:"0",net:$net,host:$host,path:$path,tls:"tls"}')
                 is_url=vmess://$(printf '%s' "$is_vmess_url" | base64 -w 0)
@@ -1344,7 +1460,7 @@ info() {
                     is_can_change=(0 1 2 3 4)
                     is_info_show=(0 1 2 10 4 6 7 8)
                 fi
-                is_url="$is_protocol://$(jq -nr --arg id "$user_id" '$id | @uri')@$host:$is_https_port?encryption=none&security=tls&type=$net&host=$host&path=$path#233boy-$net-$host"
+                is_url="$is_protocol://$(jq -nr --arg id "$user_id" '$id | @uri')@$host:$is_https_port?encryption=none&security=tls&type=$net&host=$host&path=$path#$share_name"
             fi
             [[ $is_caddy ]] && is_can_change+=(11)
             is_info_str=("$is_protocol" "$is_addr" "$is_https_port" "$user_id" "$net" "$host" "$path" tls)
@@ -1366,7 +1482,7 @@ info() {
                 is_info_show+=(8 9 20)
                 is_info_str+=(tls h3 true)
             }
-            is_vmess_url=$(jq -cn --arg name "233boy-$link_net-$is_addr" --arg addr "$is_addr" --arg port "$port" \
+            is_vmess_url=$(jq -cn --arg name "$share_name" --arg addr "$is_addr" --arg port "$port" \
                 --arg id "$uuid" --arg net "$link_net" --arg type "$is_type" \
                 '{v:2,ps:$name,add:$addr,port:$port,id:$id,aid:"0",net:$net,type:$type}
                  | if $net == "quic" then . + {tls:"tls",alpn:"h3"} else . end')
@@ -1376,7 +1492,7 @@ info() {
     ss)
         is_can_change=(0 1 4 6)
         is_info_show=(0 1 2 10 11)
-        is_url="ss://$(printf '%s' "$ss_method:$ss_password" | base64 -w 0)@${is_addr}:${port}#233boy-$net-${is_addr}"
+        is_url="ss://$(printf '%s' "$ss_method:$ss_password" | base64 -w 0)@${is_addr}:${port}#$share_name"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$ss_password" "$ss_method")
         ;;
     trojan)
@@ -1384,14 +1500,14 @@ info() {
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 4 8 20)
         url_password=$(jq -nr --arg value "$password" '$value | @uri')
-        is_url="$is_protocol://$url_password@$is_addr:$port?type=tcp&security=tls&allowInsecure=1#233boy-$net-$is_addr"
+        is_url="$is_protocol://$url_password@$is_addr:$port?type=tcp&security=tls&allowInsecure=1#$share_name"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tcp tls true)
         ;;
     hy*)
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 8 9 20)
         url_password=$(jq -nr --arg value "$password" '$value | @uri')
-        is_url="$is_protocol://$url_password@$is_addr:$port?alpn=h3&insecure=1#233boy-$net-$is_addr"
+        is_url="$is_protocol://$url_password@$is_addr:$port?alpn=h3&insecure=1#$share_name"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tls h3 true)
         ;;
     tuic)
@@ -1399,7 +1515,7 @@ info() {
         is_can_change=(0 1 4 5)
         is_info_show=(0 1 2 3 10 8 9 20 21)
         url_password=$(jq -nr --arg value "$password" '$value | @uri')
-        is_url="$is_protocol://$uuid:$url_password@$is_addr:$port?alpn=h3&allow_insecure=1&congestion_control=bbr#233boy-$net-$is_addr"
+        is_url="$is_protocol://$uuid:$url_password@$is_addr:$port?alpn=h3&allow_insecure=1&congestion_control=bbr#$share_name"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$uuid" "$password" tls h3 true bbr)
         ;;
     reality)
@@ -1417,7 +1533,7 @@ info() {
         fi
         is_info_show+=(4 8 16 17 18)
         is_info_str+=("$is_net_type" reality "$is_servername" chrome "$is_public_key")
-        is_url="$is_protocol://$uuid@$is_addr:$port?encryption=none&security=reality&flow=$is_flow&type=$is_net_type&sni=$is_servername&pbk=$is_public_key&fp=chrome#233boy-$net-$is_addr"
+        is_url="$is_protocol://$uuid@$is_addr:$port?encryption=none&security=reality&flow=$is_flow&type=$is_net_type&sni=$is_servername&pbk=$is_public_key&fp=chrome#$share_name"
         if [[ ! $is_public_key && ! $is_dont_show_info ]]; then
             warn '配置中没有 REALITY 公钥，无法生成客户端链接。'
             is_url=
@@ -1432,7 +1548,7 @@ info() {
         is_can_change=(0 1 12 4)
         is_info_show=(0 1 2 19 10)
         is_info_str=("$is_protocol" "$is_addr" "$port" "$is_socks_user" "$is_socks_pass")
-        is_url="socks://$(printf '%s' "$is_socks_user:$is_socks_pass" | base64 -w 0)@${is_addr}:${port}#233boy-$net-${is_addr}"
+        is_url="socks://$(printf '%s' "$is_socks_user:$is_socks_pass" | base64 -w 0)@${is_addr}:${port}#$share_name"
         ;;
     esac
     printf '\n-------------- %s -------------\n' "$is_config_name"
@@ -1461,7 +1577,6 @@ info() {
         else
             msg '可运行 apt-get install -y qrencode 安装终端二维码工具。'
         fi
-        printf '网页二维码：%s\n' "https://233boy.github.io/tools/qr.html#$is_url"
     fi
     footer_msg
 }
@@ -1513,7 +1628,10 @@ update() {
 
 _refresh_service_status() {
     local http_port https_port
-    is_core_ver=$("$is_core_bin" version | awk 'NR == 1 { print $3 }')
+    is_core_ver=
+    if [[ -x $is_core_bin ]]; then
+        is_core_ver=$("$is_core_bin" version | awk 'NR == 1 { print $3 }')
+    fi
     if systemctl is-active --quiet "$is_core"; then
         is_core_status=$(_green running)
         is_core_stop=
@@ -1613,7 +1731,7 @@ _main_menu_action() (
         update "$REPLY"
         ;;
     7)
-        uninstall && return 10
+        uninstall
         ;;
     8)
         msg

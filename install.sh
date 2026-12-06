@@ -30,33 +30,6 @@ warn() {
     echo -e "\n$is_warn $@\n"
 }
 
-if ! (
-    unset ID VERSION_ID
-    [[ -r /etc/os-release ]] && . /etc/os-release && [[ $ID == debian && $VERSION_ID == 12 ]]
-); then
-    err "此安装器仅支持 Debian 12 (Bookworm)，请检查 /etc/os-release。"
-fi
-[[ $EUID == 0 ]] || err "请以 root 身份执行安装。"
-cmd=$(type -P apt-get) || err "此系统缺少 apt-get。"
-
-# systemd
-[[ ! $(type -P systemctl) ]] && {
-    err "此系统缺少 ${yellow}(systemctl)${none}, 请尝试执行:${yellow} ${cmd} update -y;${cmd} install systemd -y ${none}来修复此错误."
-}
-
-# x64
-case $(uname -m):$(dpkg --print-architecture) in
-amd64:amd64 | x86_64:amd64)
-    is_arch=amd64
-    ;;
-arm64:arm64 | aarch64:arm64)
-    is_arch=arm64
-    ;;
-*)
-    err "此安装器仅支持 64 位 amd64 或 arm64 系统。"
-    ;;
-esac
-
 is_core=sing-box
 is_core_name=sing-box
 is_core_dir=/etc/$is_core
@@ -67,8 +40,10 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=$author/$is_core
-is_pkg=(wget curl unzip tar jq qrencode iproute2 procps dnsutils kmod util-linux)
+is_pkg=(ca-certificates wget curl unzip tar jq qrencode iproute2 procps dnsutils kmod util-linux)
 is_config_json=$is_core_dir/config.json
+is_tls_cer=$is_core_dir/bin/tls.cer
+is_tls_key=$is_core_dir/bin/tls.key
 
 # load bash script.
 load() {
@@ -85,13 +60,13 @@ _run_with_timeout() {
     fi
 }
 
-# wget add --no-check-certificate with progress bar
+# wget with progress bar
 _wget() {
     local -a progress=()
     if wget --help 2>&1 | grep -- '--show-progress' >/dev/null; then
         progress=(-q --show-progress)
     fi
-    _run_with_timeout 180 wget --no-check-certificate "${progress[@]}" "$@"
+    _run_with_timeout 180 wget "${progress[@]}" "$@"
 }
 
 # print a mesage
@@ -119,8 +94,6 @@ show_help() {
     echo -e "  -p, --proxy <addr>              使用代理下载, e.g., -p http://127.0.0.1:2333"
     echo -e "  -v, --core-version <ver>        自定义 $is_core_name 版本, e.g., -v v1.8.13"
     echo -e "  -h, --help                      显示此帮助界面\n"
-
-    exit 0
 }
 
 # install dependent pkg
@@ -129,6 +102,10 @@ install_pkg() {
     local -a missing=() options=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1)
     for package in "$@"; do
         case $package in
+        ca-certificates)
+            [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing+=("$package")
+            continue
+            ;;
         dnsutils) binary=dig ;;
         iproute2) binary=ss ;;
         procps) binary=sysctl ;;
@@ -156,6 +133,10 @@ install_pkg() {
             fi
         fi
     fi
+    if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        msg err "缺少 CA 证书文件，请检查 ca-certificates 安装输出。"
+        return 1
+    fi
     for binary in wget tar curl ss flock; do
         if ! command -v "$binary" >/dev/null; then
             msg err "缺少必需组件 $binary，请检查 $cmd 的安装输出。"
@@ -177,7 +158,7 @@ download() {
             if command -v curl >/dev/null; then
                 _run_with_timeout 12 curl -fsSL --connect-timeout 5 --max-time 10 --retry 1 -o "$api_file" "$url" && response=$(<"$api_file") || response=
             else
-                _run_with_timeout 12 wget --no-check-certificate -q --dns-timeout=5 --connect-timeout=5 --read-timeout=5 --tries=2 -O "$api_file" "$url" && response=$(<"$api_file") || response=
+                _run_with_timeout 12 wget -q --dns-timeout=5 --connect-timeout=5 --read-timeout=5 --tries=2 -O "$api_file" "$url" && response=$(<"$api_file") || response=
             fi
             rm -f -- "$api_file"
             is_core_ver=$(jq -er '.tag_name | select(type == "string" and test("^v[0-9]+(\\.[0-9]+)+$"))' <<<"$response" 2>/dev/null) || {
@@ -231,7 +212,8 @@ pass_args() {
             shift 2
             ;;
         -l | --local-install)
-            [[ ! -f $PWD/src/core.sh || ! -f $PWD/src/public-ip.sh || ! -f $PWD/$is_core.sh ]] && {
+            [[ ! -f $PWD/src/core.sh || ! -f $PWD/src/public-ip.sh || ! -f $PWD/src/init.sh ||
+                ! -f $PWD/src/bbr.sh || ! -f $PWD/install.sh || ! -f $PWD/$is_core.sh ]] && {
                 err "当前目录 (${PWD}) 非完整的脚本目录."
             }
             local_install=1
@@ -253,49 +235,56 @@ pass_args() {
             ;;
         -h | --help)
             show_help
+            exit 0
             ;;
         *)
-            echo -e "\n${is_err} ($@) 为未知参数...\n"
+            printf '\n%b (%s) 为未知参数。\n\n' "$is_err" "$1" >&2
             show_help
+            exit 1
             ;;
         esac
     done
     [[ $is_core_ver && $is_core_file ]] && {
         err "无法同时自定义 ${is_core_name} 版本和 ${is_core_name} 文件."
     }
+    return 0
 }
 
-# exit and remove tmpdir
+# Preserve only the private installation workspace on failure.
 exit_and_del_tmpdir() {
-    rm -rf -- "$tmpdir"
     [[ ! $1 ]] && {
-        msg err "哦豁.."
-        msg err "安装过程出现错误..."
-        echo -e "反馈问题) https://github.com/${is_sh_repo}/issues"
-        echo
+        printf '\n%b 安装失败。日志：%s\n反馈问题：https://github.com/%s/issues\n' \
+            "$is_err" "$install_log" "$is_sh_repo" >&2
         exit 1
     }
+    rm -rf -- "$tmpdir" || warn "无法清理安装临时目录：$tmpdir"
     exit 0
-}
-
-# remove sb alias and symlink
-remove_sb_alias() {
-    # Remove alias from .bashrc
-    sed -i '/alias sb=/d' /root/.bashrc 2>/dev/null
-    # Remove symlink
-    rm -f "${is_sh_bin%/*}/sb" 2>/dev/null
 }
 
 # main
 main() {
+    pass_args "$@"
+
+    if ! (
+        unset ID VERSION_ID
+        [[ -r /etc/os-release ]] && . /etc/os-release && [[ $ID == debian && $VERSION_ID == 12 ]]
+    ); then
+        err "此安装器仅支持 Debian 12 (Bookworm)，请检查 /etc/os-release。"
+    fi
+    [[ $EUID == 0 ]] || err "请以 root 身份执行安装。"
+    cmd=$(type -P apt-get) || err "此系统缺少 apt-get。"
+    type -P systemctl >/dev/null || err "此系统缺少 systemctl，请安装 systemd。"
+
+    case $(uname -m):$(dpkg --print-architecture) in
+    amd64:amd64 | x86_64:amd64) is_arch=amd64 ;;
+    arm64:arm64 | aarch64:arm64) is_arch=arm64 ;;
+    *) err "此安装器仅支持 64 位 amd64 或 arm64 系统。" ;;
+    esac
 
     # check old version
     [[ -f $is_sh_bin && -d $is_core_dir/bin && -d $is_sh_dir && -d $is_conf_dir ]] && {
         err "检测到脚本已安装。如需重装，请运行 sb，选择「其他 → 重装脚本」。"
     }
-
-    # check parameters
-    [[ $# -gt 0 ]] && pass_args "$@"
 
     # show welcome msg
     clear
@@ -311,8 +300,10 @@ main() {
         export https_proxy=$proxy
     fi
 
-    local tmpdir install_log=/tmp/sb_install.log core_archive script_archive jq_file sh_src_dir core_src_dir
+    local tmpdir install_log core_archive script_archive jq_file sh_src_dir core_src_dir staged_core
     tmpdir=$(mktemp -d) || err "无法创建安装临时目录."
+    install_log=$tmpdir/install.log
+    (umask 077; : >"$install_log") || err "无法创建安装日志：$install_log"
     core_archive=$tmpdir/core.tar.gz
     script_archive=$tmpdir/code.tar.gz
     jq_file=$tmpdir/jq
@@ -338,13 +329,15 @@ main() {
         core_archive=$is_core_file
         msg warn "${yellow}${is_core_name} 文件使用 > $is_core_file${none}"
     else
-        download core || exit_and_del_tmpdir
+        download core 2>&1 | tee -a "$install_log"
+        (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
     fi
     if [[ $local_install ]]; then
         sh_src_dir=$PWD
         msg warn "${yellow}本地获取安装脚本 > $sh_src_dir${none}"
     else
-        download sh || exit_and_del_tmpdir
+        download sh 2>&1 | tee -a "$install_log"
+        (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
         sh_src_dir=$tmpdir/sh
     fi
     check_status
@@ -355,13 +348,26 @@ main() {
         tar zxf "$script_archive" -C "$sh_src_dir" 2>&1 | tee -a "$install_log"
         (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
     fi
-    if [[ ! -f $sh_src_dir/src/public-ip.sh || ! -f $sh_src_dir/src/core.sh || ! -f $sh_src_dir/src/bbr.sh || ! -f $sh_src_dir/$is_core.sh ]]; then
-        msg err "脚本包不完整。"
-        exit_and_del_tmpdir
-    fi
-    if ! grep -Eq '^[[:blank:]]*with_conf_lock[[:blank:]]*\([[:blank:]]*\)' "$sh_src_dir/src/core.sh" ||
-        ! grep -Eq '^[[:blank:]]*_bbr_ensure_on_install[[:blank:]]*\([[:blank:]]*\)' "$sh_src_dir/src/bbr.sh"; then
-        msg err "脚本包版本与当前安装器不匹配（缺少 with_conf_lock 或 _bbr_ensure_on_install 入口函数）。"
+    local required
+    for required in install.sh "$is_core.sh" src/bbr.sh src/caddy.sh src/core.sh src/dns.sh \
+        src/download.sh src/help.sh src/init.sh src/log.sh src/public-ip.sh src/systemd.sh; do
+        if [[ ! -s $sh_src_dir/$required || ! -f $sh_src_dir/$required || -L $sh_src_dir/$required ]] ||
+            ! bash -n "$sh_src_dir/$required"; then
+            msg err "脚本包不完整或语法无效（$required）。"
+            exit_and_del_tmpdir
+        fi
+    done
+    local fn
+    for fn in with_conf_lock _remove_legacy_aliases _link_script_commands _ensure_shared_tls add; do
+        if ! grep -Eq "^[[:blank:]]*${fn}[[:blank:]]*\([[:blank:]]*\)" "$sh_src_dir/src/core.sh"; then
+            msg err "脚本包版本与当前安装器不匹配（src/core.sh 缺少 ${fn}）。"
+            exit_and_del_tmpdir
+        fi
+    done
+    if ! grep -Eq '^[[:blank:]]*_bbr_ensure_on_install[[:blank:]]*\([[:blank:]]*\)' "$sh_src_dir/src/bbr.sh" ||
+        ! grep -Eq '^[[:blank:]]*install_service[[:blank:]]*\([[:blank:]]*\)' "$sh_src_dir/src/systemd.sh" ||
+        ! grep -Eq '^[[:blank:]]*get_ip_dual[[:blank:]]*\([[:blank:]]*\)' "$sh_src_dir/src/public-ip.sh"; then
+        msg err "脚本包版本与当前安装器不匹配（缺少必需入口函数）。"
         exit_and_del_tmpdir
     fi
     . "$sh_src_dir/src/public-ip.sh" || exit_and_del_tmpdir
@@ -382,26 +388,16 @@ main() {
     fi
 
     timedatectl set-ntp true &>/dev/null || is_ntp_on=1
-    mkdir -p -- "$is_sh_dir" "$is_core_dir/bin" || exit_and_del_tmpdir
-    cp -rf -- "$sh_src_dir"/* "$is_sh_dir" 2>&1 | tee -a "$install_log"
+    mkdir -p -- "$is_sh_dir" "$is_core_dir/bin" "$is_log_dir" "$is_conf_dir" || exit_and_del_tmpdir
+    cp -rf -- "$sh_src_dir/install.sh" "$sh_src_dir/$is_core.sh" "$sh_src_dir/src" "$is_sh_dir" 2>&1 | tee -a "$install_log"
     (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
-    cp -rf -- "$core_src_dir"/* "$is_core_dir/bin" 2>&1 | tee -a "$install_log"
-    (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
-
-    # add alias
-    remove_sb_alias
-    echo "alias sb=$is_sh_bin" >>/root/.bashrc
-    echo "alias $is_core=$is_sh_bin" >>/root/.bashrc
-
-    # core command
-    ln -sf "$is_sh_dir/$is_core.sh" "$is_sh_bin" || exit_and_del_tmpdir
-    ln -sf "$is_sh_dir/$is_core.sh" "${is_sh_bin%/*}/sb" || exit_and_del_tmpdir
-
-    # chmod
-    chmod +x "$is_core_bin" "$is_sh_bin" "${is_sh_bin%/*}/sb" || exit_and_del_tmpdir
-
-    # create log dir
-    mkdir -p $is_log_dir
+    staged_core=$(mktemp "$is_core_dir/bin/.install.XXXXXX") || exit_and_del_tmpdir
+    { cp -f -- "$core_src_dir/$is_core" "$staged_core" && chmod 0755 -- "$staged_core" &&
+        mv -fT -- "$staged_core" "$is_core_bin"; } 2>&1 | tee -a "$install_log"
+    if (( PIPESTATUS[0] != 0 )); then
+        rm -f -- "$staged_core"
+        exit_and_del_tmpdir
+    fi
 
     # show a tips msg
     msg ok "生成配置文件..."
@@ -412,9 +408,6 @@ main() {
     install_service "$is_core" 2>&1 | tee -a "$install_log"
     (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
 
-    # create condf dir
-    mkdir -p $is_conf_dir
-
     load core.sh || exit_and_del_tmpdir
     if load bbr.sh; then
         _bbr_ensure_on_install
@@ -422,7 +415,13 @@ main() {
         warn "无法加载 BBR 检查脚本，将继续安装。"
     fi
     # create a reality config
-    with_conf_lock add reality || exit_and_del_tmpdir
+    if [[ (-d $is_sh_bin && ! -L $is_sh_bin) || (-d ${is_sh_bin%/*}/sb && ! -L ${is_sh_bin%/*}/sb) ]]; then
+        msg err "命令入口路径被目录占用：$is_sh_bin 或 ${is_sh_bin%/*}/sb。"
+        exit_and_del_tmpdir
+    fi
+    { chmod +x -- "$is_sh_dir/$is_core.sh" && _ensure_shared_tls && _remove_legacy_aliases &&
+        with_conf_lock add reality && _link_script_commands; } 2>&1 | tee -a "$install_log"
+    (( PIPESTATUS[0] == 0 )) || exit_and_del_tmpdir
     # remove tmp dir and exit.
     exit_and_del_tmpdir ok
 }

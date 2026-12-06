@@ -15,16 +15,16 @@ log_menu() {
         ;;
     2)
         ask list log_level 'trace debug info warn error fatal panic' '\n请选择日志级别：\n' || return 0
-        update_config_json --arg output "$is_log_dir/access.log" --arg level "$log_level" \
+        with_conf_lock update_config_json --arg output "$is_log_dir/access.log" --arg level "$log_level" \
             '.log={output:$output,level:$level,timestamp:true}' || return 1
-        manage restart &
+        _manage_bg restart
         msg "已更新日志级别为 $log_level。"
         ;;
     3)
-        update_config_json '.log={"disabled":true}' || return 1
+        with_conf_lock update_config_json '.log={"disabled":true}' || return 1
         rm -f -- "$is_log_dir"/*.log
         local remove_status=$?
-        manage restart &
+        _manage_bg restart
         (( remove_status == 0 )) || { err '日志已禁用，但无法清理全部日志文件。'; return 1; }
         msg '已禁用日志并清理日志文件。'
         ;;

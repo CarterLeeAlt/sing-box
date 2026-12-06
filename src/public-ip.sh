@@ -419,17 +419,9 @@ _try_dns_fallback_once() {
     fi
     # Unify fallback policy across menu (dual) and direct commands (single):
     # only fall back to DNS when HTTP failed to obtain any public IP.
-    if [[ $mode == dual || $mode == single ]]; then
-        [[ ${is_ipv4-} || ${is_ipv6-} ]] && return 0
-        [[ ! ${_is_dns_probed_v4-} ]] && _has_default_route 4 && need_v4=1
-        [[ ! ${_is_dns_probed_v6-} ]] && _has_default_route 6 && need_v6=1
-    elif [[ $mode == v4 ]]; then
-        [[ ${is_ipv4-} || ${_is_dns_probed_v4-} ]] && return 0
-        _has_default_route 4 && need_v4=1
-    elif [[ $mode == v6 ]]; then
-        [[ ${is_ipv6-} || ${_is_dns_probed_v6-} ]] && return 0
-        _has_default_route 6 && need_v6=1
-    fi
+    [[ ${is_ipv4-} || ${is_ipv6-} ]] && return 0
+    [[ ! ${_is_dns_probed_v4-} ]] && _has_default_route 4 && need_v4=1
+    [[ ! ${_is_dns_probed_v6-} ]] && _has_default_route 6 && need_v6=1
     (( need_v4 || need_v6 )) || return 0
     if [[ ! ${_is_dig_install_tried-} ]] && ! command -v dig >/dev/null 2>&1; then
         _is_dig_install_tried=1
@@ -481,16 +473,6 @@ _probe_family_http_cached() {
         _set_cached_ip "$family" "$result"
     fi
     [[ ${!val_var-} ]]
-}
-
-get_ip_v4() {
-    _probe_family_http_cached 4 "${1-}" || _try_dns_fallback_once "${1-}" v4
-    [[ ${is_ipv4-} ]]
-}
-
-get_ip_v6() {
-    _probe_family_http_cached 6 "${1-}" || _try_dns_fallback_once "${1-}" v6
-    [[ ${is_ipv6-} ]]
 }
 
 get_ip_dual() {
