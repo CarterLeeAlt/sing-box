@@ -53,6 +53,6 @@ WantedBy=multi-user.target" || return 1
         ;;
     esac
 
-    # enable, reload
-    systemctl enable "$1" && systemctl daemon-reload
+    # reload, enable
+    systemctl daemon-reload && systemctl enable "$1"
 }

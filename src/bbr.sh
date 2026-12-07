@@ -4,14 +4,19 @@ BBR_PROC_ROOT=${BBR_PROC_ROOT:-/proc}
 BBR_SYSCTL_CONF=${BBR_SYSCTL_CONF:-/etc/sysctl.conf}
 BBR_SYSCTL_DIR=${BBR_SYSCTL_DIR:-/etc/sysctl.d}
 BBR_SYSCTL_FILE=${BBR_SYSCTL_FILE:-$BBR_SYSCTL_DIR/99-bbr.conf}
+BBR_SYSCTL_RO_DIRS=${BBR_SYSCTL_RO_DIRS-/run/sysctl.d:/usr/local/lib/sysctl.d:/usr/lib/sysctl.d:/lib/sysctl.d}
 
-_bbr_config_paths() (
+_bbr_dir_confs() (
     local -a paths
     shopt -s nullglob dotglob
-    paths=("$BBR_SYSCTL_DIR"/*.conf)
+    paths=("$1"/*.conf)
     if (( ${#paths[@]} )); then
         printf '%s\0' "${paths[@]}" | LC_ALL=C sort -z
     fi
+)
+
+_bbr_config_paths() (
+    _bbr_dir_confs "$BBR_SYSCTL_DIR"
     if [[ ${BBR_SYSCTL_FILE%/*} != "$BBR_SYSCTL_DIR" || $BBR_SYSCTL_FILE != *.conf ]]; then
         printf '%s\0' "$BBR_SYSCTL_FILE"
     fi
@@ -92,12 +97,102 @@ _bbr_managed_target() {
     return 1
 }
 
+_bbr_is_ro_target() {
+    local target=$1 dir
+    shift
+    for dir in "$@"; do
+        [[ $target == "${dir%/}/"* ]] && return 0
+    done
+    return 1
+}
+
+_bbr_scan_candidate() {
+    local scope=$1 path=$2 base target entries key line value expected is_later=0 is_ro_non_managed=0
+    if [[ $scope == local ]]; then
+        [[ $managed || $path != "$BBR_SYSCTL_FILE" ]] || return 0
+        [[ -e $path || -L $path ]] || return 0
+        [[ ! -d $path ]] || return 0
+        if [[ ${path%/*} == "$BBR_SYSCTL_DIR" && $path == *.conf ]]; then
+            shadowed_names[${path##*/}]=1
+        fi
+    else
+        [[ -e $path || -L $path ]] || return 0
+        [[ ! -d $path ]] || return 0
+        base=${path##*/}
+        [[ ! ${shadowed_names[$base]+yes} ]] || return 0
+        shadowed_names[$base]=1
+        [[ -e $path ]] || return 0
+        [[ $base > ${BBR_SYSCTL_FILE##*/} ]] || return 0
+    fi
+    if ! target=$(readlink -f -- "$path"); then
+        is_bbr_scan_errors+=("无法解析路径 $path")
+        return 0
+    fi
+    [[ $target != /dev/null ]] || return 0
+    if [[ ! -f $target || ! -r $target ]]; then
+        is_bbr_scan_errors+=("无法读取 $path")
+        return 0
+    fi
+    if [[ ! ${parsed_ok[$target]+yes} ]]; then
+        if entries=$(_bbr_config_lines inspect "$target"); then
+            parsed_ok[$target]=1
+            parsed_entries[$target]=$entries
+        else
+            parsed_ok[$target]=0
+            is_bbr_scan_errors+=("无法扫描 $path")
+            return 0
+        fi
+    elif [[ ${parsed_ok[$target]} != 1 ]]; then
+        return 0
+    else
+        entries=${parsed_entries[$target]}
+    fi
+    [[ $entries ]] || return 0
+
+    if [[ $path == "$BBR_SYSCTL_CONF" || ${path##*/} > ${BBR_SYSCTL_FILE##*/} ]]; then
+        is_later=1
+    fi
+    if [[ $scope == ro ]] || { [[ $target != "$managed" ]] && _bbr_is_ro_target "$target" "${is_bbr_ro_dir_reals[@]}"; }; then
+        is_ro_non_managed=1
+        (( is_later )) && [[ $target != "$managed" ]] || return 0
+    else
+        if (( is_later )) && [[ $target != "$managed" ]]; then
+            is_bbr_overrides+=("$path（加载晚于 $BBR_SYSCTL_FILE）")
+        fi
+        [[ ! ${seen_local[$target]+yes} ]] || return 0
+        seen_local[$target]=1
+        [[ $target == "$managed" ]] || is_bbr_edit_files+=("$target")
+    fi
+    while IFS=$'\t' read -r key line value; do
+        expected=bbr
+        [[ $key != net.core.default_qdisc ]] || expected=fq
+        if (( is_ro_non_managed )); then
+            if [[ $value != "$expected" ]]; then
+                is_bbr_has_ro_override=1
+                is_bbr_overrides+=("$path:$line $key = ${value:-<空>}（只读系统目录，加载晚于 $BBR_SYSCTL_FILE，需手动处理）")
+            fi
+            continue
+        fi
+        if [[ $key == net.core.default_qdisc ]]; then
+            (( ++qdisc_count ))
+            qdisc_positions+=("$path:$line")
+            [[ $target != "$managed" || $value != "$expected" ]] || have_qdisc=1
+        else
+            (( ++cc_count ))
+            cc_positions+=("$path:$line")
+            [[ $target != "$managed" || $value != "$expected" ]] || have_cc=1
+        fi
+        if [[ $value != "$expected" ]]; then
+            is_bbr_conflicts+=("$path:$line $key = ${value:-<空>}（应为 $expected）")
+        fi
+    done <<<"$entries"
+}
+
 _bbr_inspect() {
     local LC_ALL=C cc_file=$BBR_PROC_ROOT/sys/net/ipv4/tcp_congestion_control
-    local path path_after target managed entries key line value expected qdisc_count=0 cc_count=0
-    local have_qdisc=0 have_cc=0
-    local -a issues=() paths=() qdisc_positions=() cc_positions=()
-    local -A seen=() later_paths=()
+    local path managed entries qdisc_count=0 cc_count=0 have_qdisc=0 have_cc=0 ro_dir dir_real
+    local -a issues=() qdisc_positions=() cc_positions=() ro_dirs=() ro_scan_dirs=()
+    local -A seen_local=() parsed_ok=() parsed_entries=() shadowed_names=() seen_dirs=()
     is_bbr_curr_cc= is_bbr_curr_qdisc= is_bbr_avail_cc=
     [[ ! -r $cc_file ]] || read -r is_bbr_curr_cc <"$cc_file"
     [[ ! -r $BBR_PROC_ROOT/sys/net/core/default_qdisc ]] ||
@@ -110,66 +205,39 @@ _bbr_inspect() {
     is_bbr_conflicts=()
     is_bbr_duplicates=()
     is_bbr_overrides=()
+    is_bbr_has_ro_override=0
+    is_bbr_ro_dir_reals=()
     is_bbr_detail=
     if ! is_bbr_managed_file=$(_bbr_managed_target 2>&1); then
         is_bbr_scan_errors+=("$is_bbr_managed_file")
         is_bbr_managed_file=
     fi
     managed=$is_bbr_managed_file
+    if [[ -d $BBR_SYSCTL_DIR ]] && dir_real=$(readlink -f -- "$BBR_SYSCTL_DIR"); then
+        seen_dirs[$dir_real]=1
+    fi
+    if [[ $BBR_SYSCTL_RO_DIRS ]]; then
+        IFS=: read -r -a ro_dirs <<<"$BBR_SYSCTL_RO_DIRS"
+        for ro_dir in "${ro_dirs[@]}"; do
+            [[ $ro_dir && -d $ro_dir ]] || continue
+            dir_real=$(readlink -f -- "$ro_dir") || continue
+            [[ ! ${seen_dirs[$dir_real]+yes} ]] || continue
+            seen_dirs[$dir_real]=1
+            ro_scan_dirs+=("$ro_dir")
+            is_bbr_ro_dir_reals+=("$dir_real")
+        done
+    fi
     while IFS= read -r -d '' path; do
-        [[ $managed || $path != "$BBR_SYSCTL_FILE" ]] || continue
-        [[ -e $path || -L $path ]] || continue
-        [[ ! -d $path ]] || continue
-        if ! target=$(readlink -f -- "$path"); then
-            is_bbr_scan_errors+=("无法解析路径 $path")
-            continue
-        fi
-        [[ $target != /dev/null ]] || continue
-        if [[ ! -f $target || ! -r $target ]]; then
-            is_bbr_scan_errors+=("无法读取 $path")
-            continue
-        fi
-        # Keep each load position for overrides, and count each real file once.
-        if [[ $target != "$managed" ]] &&
-            { [[ $path == "$BBR_SYSCTL_CONF" ]] || [[ ${path##*/} > ${BBR_SYSCTL_FILE##*/} ]]; }; then
-            later_paths[$target]+="${later_paths[$target]:+$'\n'}$path"
-        fi
-        [[ ! ${seen[$target]+yes} ]] || continue
-        seen[$target]=1
-        paths+=("$path")
+        _bbr_scan_candidate local "$path"
     done < <(_bbr_config_paths)
 
-    for path in "${paths[@]}"; do
-        if ! target=$(readlink -f -- "$path") || ! entries=$(_bbr_config_lines inspect "$target"); then
-            is_bbr_scan_errors+=("无法扫描 $path")
-            continue
-        fi
-        [[ $entries ]] || continue
-        if [[ $target != "$managed" ]]; then
-            is_bbr_edit_files+=("$target")
-        fi
-        if [[ ${later_paths[$target]} ]]; then
-            while IFS= read -r path_after; do
-                is_bbr_overrides+=("$path_after（加载晚于 $BBR_SYSCTL_FILE）")
-            done <<<"${later_paths[$target]}"
-        fi
-        while IFS=$'\t' read -r key line value; do
-            if [[ $key == net.core.default_qdisc ]]; then
-                expected=fq
-                (( ++qdisc_count ))
-                qdisc_positions+=("$path:$line")
-                [[ $target != "$managed" || $value != "$expected" ]] || have_qdisc=1
-            else
-                expected=bbr
-                (( ++cc_count ))
-                cc_positions+=("$path:$line")
-                [[ $target != "$managed" || $value != "$expected" ]] || have_cc=1
-            fi
-            if [[ $value != "$expected" ]]; then
-                is_bbr_conflicts+=("$path:$line $key = ${value:-<空>}（应为 $expected）")
-            fi
-        done <<<"$entries"
-    done
+    if (( ${#ro_scan_dirs[@]} )) && [[ ${BBR_SYSCTL_FILE%/*} == "$BBR_SYSCTL_DIR" && $BBR_SYSCTL_FILE == *.conf ]]; then
+        for ro_dir in "${ro_scan_dirs[@]}"; do
+            while IFS= read -r -d '' path; do
+                _bbr_scan_candidate ro "$path"
+            done < <(_bbr_dir_confs "$ro_dir")
+        done
+    fi
     (( qdisc_count <= 1 )) || is_bbr_duplicates+=("net.core.default_qdisc: ${qdisc_positions[*]}")
     (( cc_count <= 1 )) || is_bbr_duplicates+=("net.ipv4.tcp_congestion_control: ${cc_positions[*]}")
     [[ ${is_bbr_curr_qdisc} == fq ]] || issues+=("当前队列为 ${is_bbr_curr_qdisc:-不可读}（应为 fq）")
@@ -306,6 +374,18 @@ _bbr_enable_and_repair() {
     fi
     if (( ${#is_bbr_scan_errors[@]} )); then
         (( !quiet )) || printf 'BBR %s\n' "$is_bbr_detail" >&2
+        return 1
+    fi
+    if (( is_bbr_has_ro_override )); then
+        (( !quiet )) || printf 'BBR %s\n' "$is_bbr_detail" >&2
+        printf '检测到只读系统目录相关的 BBR 冲突配置，脚本不会修改系统目录文件；请在 %s 中以同名文件覆盖、屏蔽或调整相关链接后重试。\n' \
+            "$BBR_SYSCTL_DIR" >&2
+        return 1
+    fi
+    if _bbr_is_ro_target "$managed" "${is_bbr_ro_dir_reals[@]}"; then
+        (( !quiet )) || printf 'BBR %s\n' "$is_bbr_detail" >&2
+        printf 'BBR 托管配置 %s 指向只读系统目录 %s，脚本不会修改系统目录文件；请将其改为 %s 内的本地文件后重试。\n' \
+            "$BBR_SYSCTL_FILE" "$managed" "$BBR_SYSCTL_DIR" >&2
         return 1
     fi
     if ! _bbr_has_available_cc; then

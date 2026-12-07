@@ -83,7 +83,7 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=$author/$is_core
-is_pkg=(ca-certificates wget curl unzip tar jq iproute2 procps dnsutils kmod util-linux)
+is_pkg=(ca-certificates wget curl tar jq iproute2 procps bind9-dnsutils kmod util-linux)
 is_config_json=$is_core_dir/config.json
 is_tls_cer=$is_core_dir/bin/tls.cer
 is_tls_key=$is_core_dir/bin/tls.key
@@ -134,7 +134,7 @@ _missing_pkgs() {
             command -v jq >/dev/null && jq --version >/dev/null 2>&1 || printf '%s\n' "$package"
             continue
             ;;
-        dnsutils) binary=dig ;;
+        bind9-dnsutils) binary=dig ;;
         iproute2) binary=ss ;;
         procps) binary=sysctl ;;
         kmod) binary=modinfo ;;
@@ -175,10 +175,10 @@ _is_protected_pkg() {
         ;;
     esac
     # If the metadata cannot be read, do not risk purging the package.
-    metadata=$(dpkg-query -W -f='${Essential}\t${Priority}\n' -- "$package" 2>>"${install_log:-/dev/null}") || return 0
+    metadata=$(dpkg-query -W -f='${Essential}\t${Protected}\t${Priority}\n' -- "$package" 2>>"${install_log:-/dev/null}") || return 0
     while IFS= read -r line; do
         case $line in
-        yes$'\t'* | *$'\t'required) return 0 ;;
+        yes$'\t'* | *$'\t'yes$'\t'* | *$'\t'required) return 0 ;;
         esac
     done <<<"$metadata"
     return 1
@@ -600,11 +600,27 @@ _initialize_default_node() {
 main() {
     pass_args "$@"
 
-    if ! (
+    local os_version_id= os_rc=0 os_diag=
+    if [[ ! -r /etc/os-release ]]; then
+        err "无法读取 /etc/os-release。此安装器仅支持 Debian 11/12/13（Bullseye/Bookworm/Trixie）。"
+    fi
+    os_version_id=$(
         unset ID VERSION_ID
-        [[ -r /etc/os-release ]] && . /etc/os-release && [[ $ID == debian && $VERSION_ID == 12 ]]
-    ); then
-        err "此安装器仅支持 Debian 12 (Bookworm)，请检查 /etc/os-release。"
+        . /etc/os-release 2>/dev/null || exit 2
+        case ${ID-}:${VERSION_ID-} in
+        debian:11 | debian:12 | debian:13)
+            printf '%s\n' "$VERSION_ID"
+            exit 0
+            ;;
+        esac
+        printf 'ID=%s，VERSION_ID=%s\n' "${ID:-<空>}" "${VERSION_ID:-<空>}"
+        exit 1
+    ) || os_rc=$?
+    if (( os_rc == 2 )); then
+        err "无法解析 /etc/os-release。此安装器仅支持 Debian 11/12/13（Bullseye/Bookworm/Trixie）。"
+    elif (( os_rc != 0 )); then
+        os_diag=${os_version_id//$'\n'/\\n}
+        err "此安装器仅支持 Debian 11/12/13（Bullseye/Bookworm/Trixie），当前检测结果：${os_diag}。"
     fi
     [[ $EUID == 0 ]] || err "请以 root 身份执行安装。"
     cmd=$(type -P apt-get) || err "此系统缺少 apt-get。"
@@ -633,7 +649,7 @@ main() {
     script_archive=$tmpdir/code.tar.gz
     jq_file=$tmpdir/jq
 
-    printf '%s\n  sing-box 安装程序 (Debian 12)\n%s\n' "$border" "$border"
+    printf '%s\n  sing-box 安装程序 (Debian %s)\n%s\n' "$border" "$os_version_id" "$border"
     if [[ $proxy ]]; then
         _info '下载将使用指定的代理。'
         export https_proxy=$proxy

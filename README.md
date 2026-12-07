@@ -1,6 +1,8 @@
-# Debian 12 sing-box 安装与管理
+# Debian sing-box 安装与管理
 
-本脚本（当前版本 `v1.16`）专用于 Debian 12（Bookworm）的 64 位 `amd64` 和 `arm64` 系统，仅提供 root 交互菜单，依赖 `systemd`。
+本脚本（当前版本 `v1.17`）支持 Debian 11（Bullseye）、Debian 12（Bookworm）、Debian 13（Trixie）的 64 位 `amd64` 和 `arm64` 系统，仅提供 root 交互菜单，依赖 `systemd`。
+
+> 注：Debian 11（Bullseye）LTS 已于 2026 年 8 月 31 日结束，若旧镜像软件源返回 404，请先将 APT 源切换至 `archive.debian.org` 再运行安装器。
 
 ## 安装
 
@@ -63,7 +65,7 @@ curl -fL https://github.com/CarterLeeAlt/sing-box/raw/main/install.sh | bash -s 
 
 ### BBR、日志与 DNS
 
-- **BBR**：检查 `/etc/sysctl.conf` 与 `/etc/sysctl.d/*.conf`，展示冲突、重复和后加载覆盖项；添加节点时可当场修复或在提示后继续。持久化配置写入 `/etc/sysctl.d/99-bbr.conf`，卸载或重装后仍保留供系统使用。
+- **BBR**：检查 `/etc/sysctl.d/*.conf`（及存在的 `/etc/sysctl.conf`），展示冲突、重复和后加载覆盖项，并对 `/run/sysctl.d`、`/usr/local/lib/sysctl.d`、`/usr/lib/sysctl.d` 等系统目录中晚于 `99-bbr.conf` 的冲突配置发出只读告警（不修改系统目录文件）；添加节点时可当场修复或在提示后继续。持久化配置写入 `/etc/sysctl.d/99-bbr.conf`，卸载或重装后仍保留供系统使用。
 - **日志管理**：在「其他 → 日志管理」中实时查看日志、设置日志级别、禁用日志或清空日志文件；修改 `config.json` 前经 `sing-box check` 校验。
 - **设置 DNS**：在「其他 → 设置 DNS」中内置 `1.1.1.1`、`8.8.8.8`、`h3://dns.google/dns-query`、`h3://cloudflare-dns.com/dns-query`、`h3://family.cloudflare-dns.com/dns-query`、`set`（自定义）与 `none`（清空）。自定义支持 IPv4、IPv6 及 `tcp`/`udp`/`tls`/`https`/`quic`/`h3` URL（支持端口、带方括号 IPv6 以及 `https`/`h3` 路径），写入前通过 `sing-box check` 校验，校验失败时保留原配置。
 
@@ -86,9 +88,9 @@ curl -fL https://github.com/CarterLeeAlt/sing-box/raw/main/install.sh | bash -s 
 | `/etc/sysctl.d/99-bbr.conf` | 持久化 BBR 内核参数（卸载与重装均保留） |
 | `/usr/local/bin/sb`、`/usr/local/bin/sing-box` | 交互菜单入口软链 |
 
-## 旧版升级说明（`v1.14` 及以前 → `v1.16`）
+## 旧版升级说明（`v1.14` 及以前 → `v1.17`）
 
-- `v1.15` 起仅支持 Debian 12（Bookworm）纯交互菜单，移除了命令行子命令模式（仅支持无参启动 `sb` / `sing-box`）。
+- `v1.15` 起改为纯交互菜单，移除了命令行子命令模式（仅支持无参启动 `sb` / `sing-box`）；当前支持 Debian 11 / 12 / 13。
 - Caddy 站点配置目录由 `/etc/caddy/233boy` 调整为 `/etc/caddy/sing-box`（不再保留旧目录迁移垫片），且安装器不再向 `/root/.bashrc` 写入别名。
 - 如从 `v1.14` 或更早版本升级，建议先备份节点参数，再在菜单执行重装或卸载旧版后全新安装。
 

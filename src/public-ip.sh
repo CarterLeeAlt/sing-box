@@ -16,7 +16,9 @@ _pkg_run() {
     local action=$1
     shift
     local -a options=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=1)
-    DEBIAN_FRONTEND=noninteractive _run_with_timeout 60 "$cmd" "${options[@]}" "$action" -y "$@"
+    local -a action_opts=(-y)
+    [[ $action != install ]] || action_opts+=(--no-remove)
+    DEBIAN_FRONTEND=noninteractive _run_with_timeout 60 "$cmd" "${options[@]}" "$action" "${action_opts[@]}" "$@"
 }
 
 ensure_ip_deps() {
@@ -26,9 +28,9 @@ ensure_ip_deps() {
     (( ${#requested[@]} )) || requested=(curl)
     for item in "${requested[@]}"; do
         case $item in
-        dig | dnsutils)
+        dig | bind9-dnsutils)
             bin=dig
-            pkg=dnsutils
+            pkg=bind9-dnsutils
             ;;
         *)
             bin=$item
@@ -45,7 +47,7 @@ ensure_ip_deps() {
             if (( ${#missing[@]} > 1 )); then
                 for pkg in "${missing[@]}"; do
                     bin=$pkg
-                    [[ $pkg == dnsutils ]] && bin=dig
+                    [[ $pkg == bind9-dnsutils ]] && bin=dig
                     command -v "$bin" >/dev/null 2>&1 && continue
                     _pkg_run install "$pkg" >&2 ||
                         printf '警告: 组件 %s 安装失败，将使用现有工具继续。\n' "$pkg" >&2

@@ -3,7 +3,7 @@
 show_help() {
     printf '\n%s 管理脚本 %s\n\n' "$is_core_name" "$is_sh_ver"
     printf '%s\n' \
-        '支持 Debian 12（Bookworm），64 位 amd64 或 arm64。' \
+        '支持 Debian 11/12/13（Bullseye/Bookworm/Trixie），64 位 amd64 或 arm64。' \
         '以 root 身份运行 sb 或 sing-box 进入菜单。主菜单回车、0 或 q 退出。' \
         '' \
         '添加配置  检查 BBR 后从 21 种协议中选用，包括 Direct。' \
