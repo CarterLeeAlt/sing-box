@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: get ver
         run: |
           is_sh_ver=$(sed -n 's/^is_sh_ver=//p' sing-box.sh)
@@ -22,7 +22,7 @@ jobs:
       - name: tar
         run: tar zcvf code.tar.gz install.sh sing-box.sh LICENSE README.md src
       - name: release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: code.tar.gz
           tag_name: ${{ env.is_sh_ver }}
